@@ -1,5 +1,130 @@
 import CoreBluetooth
 import Foundation
+import IOKit
+
+// MARK: - Battery Parser
+
+struct XiaomiIORegistryBatteryCandidate: Equatable {
+    let deviceKey: String
+    let physicalUniqueID: String?
+    let productName: String?
+    let batteryPercent: Int?
+}
+
+enum XiaomiBLEBatteryParser {
+    /// Parses standard BLE GATT Battery Level characteristic (0x2A19: single UInt8 in 0...100).
+    static func parseBatteryLevel(_ data: Data) -> Int? {
+        guard let byte = data.first else { return nil }
+        let percent = Int(byte)
+        guard (0...100).contains(percent) else { return nil }
+        return percent
+    }
+
+    static func formatBatteryBadge(_ percent: Int?) -> String? {
+        guard let percent, (0...100).contains(percent) else { return nil }
+        return "电量 \(percent)%"
+    }
+
+    /// Resolves the IORegistry fallback battery level bound to the currently connected BLE peripheral.
+    /// Returns `nil` whenever attribution across multiple connected remotes is ambiguous so one remote's
+    /// battery is never misattributed to another.
+    static func resolveIORegistryBatteryPercent(
+        candidates: [XiaomiIORegistryBatteryCandidate],
+        peripheralIdentifier: String?,
+        peripheralName: String?,
+        connectedATVVCount: Int = 1
+    ) -> Int? {
+        // 1. Coalesce multiple IORegistry nodes belonging to the same physical remote (same deviceKey).
+        var orderedKeys: [String] = []
+        var mergedByKey: [String: XiaomiIORegistryBatteryCandidate] = [:]
+
+        for candidate in candidates {
+            let normalizedKey = candidate.deviceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normalizedKey.isEmpty else { continue }
+            let normalizedPhysID = candidate.physicalUniqueID?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanPhysID = (normalizedPhysID?.isEmpty == false) ? normalizedPhysID : nil
+            let normalizedProduct = candidate.productName?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanProduct = (normalizedProduct?.isEmpty == false) ? normalizedProduct : nil
+            let validPercent = candidate.batteryPercent.flatMap { (0...100).contains($0) ? $0 : nil }
+
+            if let existing = mergedByKey[normalizedKey] {
+                mergedByKey[normalizedKey] = XiaomiIORegistryBatteryCandidate(
+                    deviceKey: normalizedKey,
+                    physicalUniqueID: existing.physicalUniqueID ?? cleanPhysID,
+                    productName: existing.productName ?? cleanProduct,
+                    batteryPercent: existing.batteryPercent ?? validPercent
+                )
+            } else {
+                orderedKeys.append(normalizedKey)
+                mergedByKey[normalizedKey] = XiaomiIORegistryBatteryCandidate(
+                    deviceKey: normalizedKey,
+                    physicalUniqueID: cleanPhysID,
+                    productName: cleanProduct,
+                    batteryPercent: validPercent
+                )
+            }
+        }
+
+        let devices = orderedKeys.compactMap { mergedByKey[$0] }
+        guard !devices.isEmpty else { return nil }
+
+        // 2. Exact per-peripheral UUID binding against IORegistry PhysicalDeviceUniqueID.
+        if let rawID = peripheralIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawID.isEmpty {
+            let targetID = rawID.lowercased()
+            let idMatches = devices.filter { $0.physicalUniqueID?.lowercased() == targetID }
+            if idMatches.count == 1 {
+                // Explicitly bound to this peripheral; if it has no BatteryPercent, do not fall back to another remote.
+                return idMatches[0].batteryPercent
+            }
+            if idMatches.count > 1 {
+                return nil
+            }
+        }
+
+        // 3. Unambiguous single physical remote attached to macOS (and at most 1 connected ATVV peripheral),
+        //    unless the candidate carries a valid UUID PhysicalDeviceUniqueID that explicitly disagrees with
+        //    the connected BLE peripheral's UUID.
+        if devices.count == 1 && connectedATVVCount <= 1 {
+            let candidate = devices[0]
+            if let candPhysID = candidate.physicalUniqueID,
+               UUID(uuidString: candPhysID) != nil,
+               let rawID = peripheralIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawID.isEmpty,
+               candPhysID.caseInsensitiveCompare(rawID) != .orderedSame {
+                return nil
+            }
+            return candidate.batteryPercent
+        }
+
+        // 4. Multiple remotes connected: only allow exact unique non-empty Product name binding
+        //    when every physical device has a known Product name and all connected ATVV remotes are represented.
+        if devices.count > 1,
+           devices.count >= connectedATVVCount,
+           let rawName = peripheralName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawName.isEmpty,
+           devices.allSatisfy({ $0.productName != nil }) {
+            let targetName = rawName.lowercased()
+            let nameMatches = devices.filter { $0.productName?.lowercased() == targetName }
+            if nameMatches.count == 1 {
+                let matched = nameMatches[0]
+                if let candPhysID = matched.physicalUniqueID,
+                   UUID(uuidString: candPhysID) != nil,
+                   let rawID = peripheralIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawID.isEmpty,
+                   candPhysID.caseInsensitiveCompare(rawID) != .orderedSame {
+                    return nil
+                }
+                return matched.batteryPercent
+            }
+        }
+
+        // Ambiguous attribution: hide battery rather than displaying another remote's charge.
+        return nil
+    }
+}
 
 // MARK: - Connection State
 
@@ -43,7 +168,7 @@ enum XiaomiBLEConnectionState: Equatable {
 
 /// Manages direct CoreBluetooth ATVV connections to Xiaomi Bluetooth voice remotes (RC001/RC003).
 /// All CoreBluetooth work runs on a dedicated serial `bleQueue`.
-/// All public callbacks (`onConnectionStateChanged`, `onPeripheralUUIDDiscovered`,
+/// All public callbacks (`onConnectionStateChanged`, `onBatteryPercentChanged`, `onPeripheralUUIDDiscovered`,
 /// `onStreamStart`, `onPCMChunk`, `onStreamStop`, `onStreamError`) are dispatched
 /// asynchronously on `DispatchQueue.main` in strict FIFO order without blocking `bleQueue`.
 final class XiaomiBLEAudioManager: NSObject {
@@ -53,6 +178,8 @@ final class XiaomiBLEAudioManager: NSObject {
     static let atvvTXCBUUID = CBUUID(string: ATVVProtocolStateMachine.txUUID)
     static let atvvRXCBUUID = CBUUID(string: ATVVProtocolStateMachine.rxUUID)
     static let atvvControlCBUUID = CBUUID(string: ATVVProtocolStateMachine.controlUUID)
+    static let batteryServiceCBUUID = CBUUID(string: "180F")
+    static let batteryLevelCBUUID = CBUUID(string: "2A19")
 
     private static let remoteNameHints = [
         "小米蓝牙语音遥控器",
@@ -76,6 +203,11 @@ final class XiaomiBLEAudioManager: NSObject {
     var onConnectionStateChanged: ((XiaomiBLEConnectionState) -> Void)? {
         get { callbackLock.withLock { _onConnectionStateChanged } }
         set { callbackLock.withLock { _onConnectionStateChanged = newValue } }
+    }
+
+    var onBatteryPercentChanged: ((Int?) -> Void)? {
+        get { callbackLock.withLock { _onBatteryPercentChanged } }
+        set { callbackLock.withLock { _onBatteryPercentChanged = newValue } }
     }
 
     var onPeripheralUUIDDiscovered: ((String) -> Void)? {
@@ -109,14 +241,34 @@ final class XiaomiBLEAudioManager: NSObject {
         stateLock.withLock { _state }
     }
 
+    var batteryPercent: Int? {
+        let (currentState, gattPercent) = stateLock.withLock { (_state, _gattBatteryPercent) }
+        guard currentState.isConnectedOrStreaming else { return nil }
+        if let gattPercent {
+            return gattPercent
+        }
+        return readXiaomiIORegistryBatteryPercent()
+    }
+
+    var isBluetoothUnauthorized: Bool {
+        let auth = CBManager.authorization
+        return auth == .denied || auth == .restricted
+    }
+
     // MARK: - Internal State (accessed strictly on bleQueue unless locked)
 
+    private static let bleQueueSpecificKey = DispatchSpecificKey<UInt8>()
     private let bleQueue = DispatchQueue(label: "com.lynn.F5Relay.xiaomiBLEQueue", qos: .userInitiated)
     private let stateLock = NSLock()
     private let callbackLock = NSLock()
 
     private var _state: XiaomiBLEConnectionState = .disabled
+    private var _gattBatteryPercent: Int? = nil
+    private var _connectedPeripheralUUID: String? = nil
+    private var _connectedPeripheralRawName: String? = nil
+    private var _connectedATVVPeripheralCount: Int = 0
     private var _onConnectionStateChanged: ((XiaomiBLEConnectionState) -> Void)?
+    private var _onBatteryPercentChanged: ((Int?) -> Void)?
     private var _onPeripheralUUIDDiscovered: ((String) -> Void)?
     private var _onStreamStart: ((_ deviceName: String, _ sampleRate: Int) -> Void)?
     private var _onPCMChunk: ((_ pcm16kMono: Data, _ level: Float) -> Void)?
@@ -134,6 +286,7 @@ final class XiaomiBLEAudioManager: NSObject {
     private var txChar: CBCharacteristic?
     private var rxChar: CBCharacteristic?
     private var controlChar: CBCharacteristic?
+    private var batteryLevelChar: CBCharacteristic?
     private var rxNotifying: Bool = false
     private var controlNotifying: Bool = false
     private var didSendGetCaps: Bool = false
@@ -156,6 +309,7 @@ final class XiaomiBLEAudioManager: NSObject {
 
     private override init() {
         super.init()
+        bleQueue.setSpecific(key: Self.bleQueueSpecificKey, value: 1)
     }
 
     // MARK: - Public Control API
@@ -253,6 +407,242 @@ final class XiaomiBLEAudioManager: NSObject {
         }
     }
 
+    func refreshBatteryLevel() {
+        bleQueue.async { [weak self] in
+            self?.refreshBatteryLevelOnQueue()
+        }
+    }
+
+    private func refreshBatteryLevelOnQueue() {
+        updateConnectedPeripheralIdentityOnQueue()
+        guard isEnabled,
+              let p = peripheral,
+              p.state == .connected,
+              let batteryChar = batteryLevelChar else { return }
+        p.readValue(for: batteryChar)
+    }
+
+    private func updateConnectedPeripheralIdentityOnQueue() {
+        let currentUUID = peripheral?.identifier.uuidString
+        let trimmedRawName = peripheral?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentRawName = (trimmedRawName?.isEmpty == false) ? trimmedRawName : nil
+        let atvvCount: Int
+        if let central, central.state == .poweredOn {
+            atvvCount = max(
+                central.retrieveConnectedPeripherals(withServices: [Self.atvvServiceCBUUID]).count,
+                peripheral == nil ? 0 : 1
+            )
+        } else {
+            atvvCount = peripheral == nil ? 0 : 1
+        }
+        stateLock.withLock {
+            _connectedPeripheralUUID = currentUUID
+            _connectedPeripheralRawName = currentRawName
+            _connectedATVVPeripheralCount = atvvCount
+        }
+    }
+
+    private func liveConnectedPeripheralIdentitySnapshot() -> (uuid: String?, rawName: String?, atvvCount: Int) {
+        let readOnQueue: () -> (String?, String?, Int) = {
+            self.updateConnectedPeripheralIdentityOnQueue()
+            return self.stateLock.withLock {
+                (self._connectedPeripheralUUID, self._connectedPeripheralRawName, self._connectedATVVPeripheralCount)
+            }
+        }
+        if DispatchQueue.getSpecific(key: Self.bleQueueSpecificKey) != nil {
+            return readOnQueue()
+        }
+        return bleQueue.sync(execute: readOnQueue)
+    }
+
+    /// Lightweight macOS IORegistry fallback for Xiaomi RC001/RC003 remotes that expose
+    /// `BatteryPercent` through HID/Bluetooth services when GATT 0x180F is absent or deferred.
+    /// Queries live connected ATVV peripherals and binds strictly to the currently connected BLE peripheral
+    /// to prevent cross-remote misattribution.
+    func readXiaomiIORegistryBatteryPercent() -> Int? {
+        let snapshot = liveConnectedPeripheralIdentitySnapshot()
+        return readXiaomiIORegistryBatteryPercent(
+            peripheralIdentifier: snapshot.uuid,
+            peripheralName: snapshot.rawName,
+            connectedATVVCount: snapshot.atvvCount
+        )
+    }
+
+    private func readXiaomiIORegistryBatteryPercent(
+        peripheralIdentifier: String?,
+        peripheralName: String?,
+        connectedATVVCount: Int
+    ) -> Int? {
+        let candidates = Self.collectXiaomiIORegistryBatteryCandidates()
+        return XiaomiBLEBatteryParser.resolveIORegistryBatteryPercent(
+            candidates: candidates,
+            peripheralIdentifier: peripheralIdentifier,
+            peripheralName: peripheralName,
+            connectedATVVCount: connectedATVVCount
+        )
+    }
+
+    private static func collectXiaomiIORegistryBatteryCandidates() -> [XiaomiIORegistryBatteryCandidate] {
+        var candidates: [XiaomiIORegistryBatteryCandidate] = []
+        let serviceClasses = ["AppleDeviceManagementHIDEventService", "IOHIDDevice"]
+        for serviceClass in serviceClasses {
+            guard let matching = IOServiceMatching(serviceClass) else { continue }
+            var iterator: io_iterator_t = IO_OBJECT_NULL
+            let kr = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
+            guard kr == KERN_SUCCESS, iterator != IO_OBJECT_NULL else { continue }
+            defer { IOObjectRelease(iterator) }
+
+            while true {
+                let service = IOIteratorNext(iterator)
+                guard service != IO_OBJECT_NULL else { break }
+                defer { IOObjectRelease(service) }
+
+                if let candidate = inspectXiaomiIORegistryService(service) {
+                    candidates.append(candidate)
+                }
+            }
+        }
+        return candidates
+    }
+
+    private static func readIORegistryIntProperty(_ entry: io_registry_entry_t, key: String) -> Int? {
+        guard let cfValue = IORegistryEntryCreateCFProperty(
+            entry,
+            key as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else {
+            return nil
+        }
+        if let number = cfValue as? NSNumber {
+            return number.intValue
+        }
+        return nil
+    }
+
+    private static func readIORegistryStringProperty(_ entry: io_registry_entry_t, key: String) -> String? {
+        guard let cfValue = IORegistryEntryCreateCFProperty(
+            entry,
+            key as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else {
+            return nil
+        }
+        guard let raw = cfValue as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func inspectXiaomiIORegistryService(
+        _ entry: io_registry_entry_t,
+        maxParentDepth: Int = 3
+    ) -> XiaomiIORegistryBatteryCandidate? {
+        var current: io_registry_entry_t = entry
+        var ownsCurrent = false
+        defer {
+            if ownsCurrent && current != IO_OBJECT_NULL {
+                IOObjectRelease(current)
+            }
+        }
+
+        var matchedXiaomi = false
+        var highestMatchedRegistryID: UInt64 = 0
+        var physicalUniqueID: String?
+        var deviceAddress: String?
+        var serialNumber: String?
+        var locationID: Int?
+        var productName: String?
+
+        let rawBattery = readIORegistryIntProperty(entry, key: "BatteryPercent")
+        let validBattery = rawBattery.flatMap { (0...100).contains($0) ? $0 : nil }
+
+        for depth in 0...maxParentDepth {
+            let vendor = readIORegistryIntProperty(current, key: "VendorID")
+            let product = readIORegistryIntProperty(current, key: "ProductID")
+            let isXiaomiNode: Bool
+            if let vendor, let product {
+                if vendor == Int(XiaomiRemoteHIDPolicy.xiaomiVendorID)
+                    && product == Int(XiaomiRemoteHIDPolicy.xiaomiProductID) {
+                    isXiaomiNode = true
+                    matchedXiaomi = true
+                } else {
+                    if !matchedXiaomi {
+                        return nil
+                    }
+                    isXiaomiNode = false
+                }
+            } else {
+                isXiaomiNode = false
+            }
+
+            if isXiaomiNode {
+                var regID: UInt64 = 0
+                if IORegistryEntryGetRegistryEntryID(current, &regID) == KERN_SUCCESS, regID != 0 {
+                    highestMatchedRegistryID = regID
+                }
+                if physicalUniqueID == nil {
+                    physicalUniqueID = readIORegistryStringProperty(current, key: "PhysicalDeviceUniqueID")
+                }
+                if deviceAddress == nil {
+                    deviceAddress = readIORegistryStringProperty(current, key: "DeviceAddress")
+                }
+                if serialNumber == nil {
+                    serialNumber = readIORegistryStringProperty(current, key: "SerialNumber")
+                }
+                if locationID == nil,
+                   let loc = readIORegistryIntProperty(current, key: "LocationID"),
+                   loc != 0 {
+                    locationID = loc
+                }
+                if productName == nil {
+                    productName = readIORegistryStringProperty(current, key: "Product")
+                }
+            }
+
+            guard depth < maxParentDepth else { break }
+            var parent: io_registry_entry_t = IO_OBJECT_NULL
+            let kr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent)
+            guard kr == KERN_SUCCESS, parent != IO_OBJECT_NULL else { break }
+            if ownsCurrent && current != IO_OBJECT_NULL {
+                IOObjectRelease(current)
+            }
+            current = parent
+            ownsCurrent = true
+        }
+
+        guard matchedXiaomi else { return nil }
+
+        if physicalUniqueID == nil {
+            physicalUniqueID = readIORegistryStringProperty(entry, key: "PhysicalDeviceUniqueID")
+        }
+        if productName == nil {
+            productName = readIORegistryStringProperty(entry, key: "Product")
+        }
+
+        let deviceKey: String
+        if let physicalUniqueID {
+            deviceKey = "phys:\(physicalUniqueID.lowercased())"
+        } else if let deviceAddress {
+            deviceKey = "addr:\(deviceAddress.lowercased())"
+        } else if let serialNumber {
+            deviceKey = "serial:\(serialNumber.lowercased())"
+        } else if let locationID {
+            deviceKey = "loc:\(locationID)"
+        } else if highestMatchedRegistryID != 0 {
+            deviceKey = "reg:\(highestMatchedRegistryID)"
+        } else {
+            return nil
+        }
+
+        return XiaomiIORegistryBatteryCandidate(
+            deviceKey: deviceKey,
+            physicalUniqueID: physicalUniqueID,
+            productName: productName,
+            batteryPercent: validBattery
+        )
+    }
+
     /// Host-initiated stream stop (e.g. user cancel, local timeout, or rejected incoming stream).
     /// Sends MIC_CLOSE, cancels stream timers, resets stream state, and restores `.connected`
     /// without emitting a redundant `onStreamStop`.
@@ -289,6 +679,22 @@ final class XiaomiBLEAudioManager: NSObject {
         DispatchQueue.main.async {
             callback?(newState)
         }
+    }
+
+    @discardableResult
+    private func updateGattBatteryPercent(_ percent: Int?) -> Bool {
+        let normalized = percent.flatMap { (0...100).contains($0) ? $0 : nil }
+        let changed: Bool = stateLock.withLock {
+            guard _gattBatteryPercent != normalized else { return false }
+            _gattBatteryPercent = normalized
+            return true
+        }
+        guard changed else { return false }
+        let callback = onBatteryPercentChanged
+        DispatchQueue.main.async {
+            callback?(normalized)
+        }
+        return true
     }
 
     private func emitPeripheralUUIDDiscovered(_ uuidString: String) {
@@ -336,8 +742,12 @@ final class XiaomiBLEAudioManager: NSObject {
 
         switch cbState {
         case .poweredOn:
-            if triggerDiscoveryIfIdle && peripheral == nil {
-                discoverAndConnect()
+            if triggerDiscoveryIfIdle {
+                if peripheral == nil {
+                    discoverAndConnect()
+                } else {
+                    refreshBatteryLevelOnQueue()
+                }
             }
         case .poweredOff:
             handleBluetoothUnavailable("系统蓝牙未开启")
@@ -450,6 +860,7 @@ final class XiaomiBLEAudioManager: NSObject {
         txChar = nil
         rxChar = nil
         controlChar = nil
+        batteryLevelChar = nil
         rxNotifying = false
         controlNotifying = false
         didSendGetCaps = false
@@ -458,6 +869,12 @@ final class XiaomiBLEAudioManager: NSObject {
         streamReceivedAnyAudio = false
         upsamplePreviousSample = nil
         protocolHandler.reset()
+        stateLock.withLock {
+            _connectedPeripheralUUID = nil
+            _connectedPeripheralRawName = nil
+            _connectedATVVPeripheralCount = 0
+        }
+        updateGattBatteryPercent(nil)
     }
 
     private func normalizedRemoteName(_ raw: String?) -> String {
@@ -806,6 +1223,7 @@ final class XiaomiBLEAudioManager: NSObject {
                 emitPeripheralUUIDDiscovered(verifiedUUID)
             }
             let sampleRate = protocolHandler.codec?.sampleRate ?? 8_000
+            updateConnectedPeripheralIdentityOnQueue()
             updateState(.connected(name: connectedDeviceName, version: caps.version.description, sampleRate: sampleRate))
             KeyInterceptor.shared.log(
                 "[XiaomiBLE] ATVV 握手成功: device=\(connectedDeviceName), v\(caps.version.description), codec=\(protocolHandler.codec?.description ?? "?"), frameSize=\(caps.frameSize)"
@@ -890,9 +1308,10 @@ extension XiaomiBLEAudioManager: CBCentralManagerDelegate {
         guard isEnabled, peripheral === self.peripheral else { return }
         cancelConnectTimer()
         connectedDeviceName = normalizedRemoteName(peripheral.name)
-        KeyInterceptor.shared.log("[XiaomiBLE] BLE 已连接: \(connectedDeviceName)，开始发现 ATVV 服务")
+        updateConnectedPeripheralIdentityOnQueue()
+        KeyInterceptor.shared.log("[XiaomiBLE] BLE 已连接: \(connectedDeviceName)，开始发现 ATVV 与电池服务")
         startHandshakeTimer()
-        peripheral.discoverServices([Self.atvvServiceCBUUID])
+        peripheral.discoverServices([Self.atvvServiceCBUUID, Self.batteryServiceCBUUID])
     }
 
     func centralManager(
@@ -967,6 +1386,10 @@ extension XiaomiBLEAudioManager: CBPeripheralDelegate {
             [Self.atvvTXCBUUID, Self.atvvRXCBUUID, Self.atvvControlCBUUID],
             for: atvvService
         )
+
+        if let batteryService = peripheral.services?.first(where: { $0.uuid == Self.batteryServiceCBUUID }) {
+            peripheral.discoverCharacteristics([Self.batteryLevelCBUUID], for: batteryService)
+        }
     }
 
     func peripheral(
@@ -974,7 +1397,25 @@ extension XiaomiBLEAudioManager: CBPeripheralDelegate {
         didDiscoverCharacteristicsFor service: CBService,
         error: Error?
     ) {
-        guard isEnabled, peripheral === self.peripheral, service.uuid == Self.atvvServiceCBUUID else { return }
+        guard isEnabled, peripheral === self.peripheral else { return }
+
+        if service.uuid == Self.batteryServiceCBUUID {
+            if let error {
+                KeyInterceptor.shared.log("[XiaomiBLE] 发现电池服务特征失败（不影响语音直连）: \(error.localizedDescription)")
+                return
+            }
+            guard let batteryChar = service.characteristics?.first(where: { $0.uuid == Self.batteryLevelCBUUID }) else {
+                return
+            }
+            batteryLevelChar = batteryChar
+            peripheral.readValue(for: batteryChar)
+            if batteryChar.properties.contains(.notify) && !batteryChar.isNotifying {
+                peripheral.setNotifyValue(true, for: batteryChar)
+            }
+            return
+        }
+
+        guard service.uuid == Self.atvvServiceCBUUID else { return }
         if let error {
             KeyInterceptor.shared.log("[XiaomiBLE] 发现 ATVV 特征失败: \(error.localizedDescription)")
             central?.cancelPeripheralConnection(peripheral)
@@ -1019,6 +1460,12 @@ extension XiaomiBLEAudioManager: CBPeripheralDelegate {
         error: Error?
     ) {
         guard isEnabled, peripheral === self.peripheral else { return }
+        if characteristic.uuid == Self.batteryLevelCBUUID {
+            if let error {
+                KeyInterceptor.shared.log("[XiaomiBLE] 订阅电池电量通知失败（不影响语音直连）: \(error.localizedDescription)")
+            }
+            return
+        }
         if let error {
             KeyInterceptor.shared.log("[XiaomiBLE] 订阅特征 \(characteristic.uuid.uuidString) 失败: \(error.localizedDescription)")
             central?.cancelPeripheralConnection(peripheral)
@@ -1044,7 +1491,11 @@ extension XiaomiBLEAudioManager: CBPeripheralDelegate {
     ) {
         guard isEnabled, peripheral === self.peripheral else { return }
         if let error {
-            KeyInterceptor.shared.log("[XiaomiBLE] 读取特征通知失败: \(error.localizedDescription)")
+            if characteristic.uuid == Self.batteryLevelCBUUID {
+                KeyInterceptor.shared.log("[XiaomiBLE] 读取电池电量失败（不影响语音直连）: \(error.localizedDescription)")
+            } else {
+                KeyInterceptor.shared.log("[XiaomiBLE] 读取特征通知失败: \(error.localizedDescription)")
+            }
             return
         }
         guard let data = characteristic.value else { return }
@@ -1054,6 +1505,11 @@ extension XiaomiBLEAudioManager: CBPeripheralDelegate {
             handleControlData(data)
         case Self.atvvRXCBUUID:
             handleAudioData(data)
+        case Self.batteryLevelCBUUID:
+            if let percent = XiaomiBLEBatteryParser.parseBatteryLevel(data),
+               updateGattBatteryPercent(percent) {
+                KeyInterceptor.shared.log("[XiaomiBLE] 读取到遥控器电量 (GATT): \(percent)%")
+            }
         default:
             break
         }

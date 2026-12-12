@@ -97,6 +97,20 @@ struct XiaomiRemoteHIDConfig: Equatable {
 }
 
 /// 纯函数、可单元测试的小米遥控器 HID 隔离与 UserKeyMapping 策略
+/// macOS「输入监控」权限状态（用于小米遥控器 5 键映射）
+enum XiaomiInputMonitoringStatus: Equatable {
+    case granted
+    case notDetermined
+    case denied
+}
+
+/// 针对当前「输入监控」权限状态应执行的用户引导动作
+enum XiaomiInputMonitoringActionKind: Equatable {
+    case none
+    case requestSystemPrompt
+    case openSystemSettings
+}
+
 enum XiaomiRemoteHIDPolicy {
     static let xiaomiVendorID: UInt32 = 0x2717
     static let xiaomiProductID: UInt32 = 0x32B8
@@ -114,10 +128,34 @@ enum XiaomiRemoteHIDPolicy {
         isTargetDevice(vendorID: snapshot.vendorID, productID: snapshot.productID)
     }
 
+    /// 将底层 `IOHIDAccessType` 映射为纯策略枚举
+    static func inputMonitoringStatus(from access: IOHIDAccessType) -> XiaomiInputMonitoringStatus {
+        switch access {
+        case kIOHIDAccessTypeGranted:
+            return .granted
+        case kIOHIDAccessTypeUnknown:
+            return .notDetermined
+        default:
+            return .denied
+        }
+    }
+
+    /// 根据当前权限状态决定点击授权按钮时的动作
+    static func permissionActionKind(for status: XiaomiInputMonitoringStatus) -> XiaomiInputMonitoringActionKind {
+        switch status {
+        case .granted:
+            return .none
+        case .notDetermined:
+            return .requestSystemPrompt
+        case .denied:
+            return .openSystemSettings
+        }
+    }
+
     /// 仅当系统明确授予「输入监控」权限 (`kIOHIDAccessTypeGranted`) 时才允许开启 5 键 IOHIDManager 监听与屏蔽，
     /// 避免在 `.unknown` / `.denied` 且无外设接入时被 `IOHIDManagerOpen == kIOReturnSuccess` 误导
     static func canEnableInputMonitoring(access: IOHIDAccessType) -> Bool {
-        access == kIOHIDAccessTypeGranted
+        inputMonitoringStatus(from: access) == .granted
     }
 
     /// `IOHIDDeviceCallback` 收到非 `kIOReturnSuccess` 结果时必须降级关闭 5 键屏蔽并还原原生按键
@@ -284,6 +322,40 @@ final class XiaomiRemoteHIDMapper {
         configLock.lock()
         defer { configLock.unlock() }
         return _config
+    }
+
+    /// 实时读取系统「输入监控」权限状态
+    var currentInputMonitoringStatus: XiaomiInputMonitoringStatus {
+        XiaomiRemoteHIDPolicy.inputMonitoringStatus(from: IOHIDCheckAccess(kIOHIDRequestTypeListenEvent))
+    }
+
+    /// 根据当前「输入监控」权限状态执行对应授权动作：
+    /// - `.granted`: 若插件已启用则立即尝试恢复 IOHIDManager 并返回 `.granted`
+    /// - `.notDetermined`: 触发原生 `IOHIDRequestAccess` 授权弹窗并在系统设置中注册 F5Relay；不抢占弹窗焦点
+    /// - `.denied`: 直接跳转「系统设置 → 隐私与安全性 → 输入监控」
+    @discardableResult
+    func requestOrOpenInputMonitoringPermission() -> XiaomiInputMonitoringStatus {
+        let status = currentInputMonitoringStatus
+        switch XiaomiRemoteHIDPolicy.permissionActionKind(for: status) {
+        case .none:
+            _ = retryInputMonitoringIfPermitted()
+            return .granted
+        case .requestSystemPrompt:
+            KeyInterceptor.shared.log("[XiaomiRemoteHIDMapper] 正在请求「输入监控」系统授权弹窗")
+            let requestGranted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+            let refreshed = currentInputMonitoringStatus
+            if requestGranted || refreshed == .granted {
+                _ = retryInputMonitoringIfPermitted()
+                return .granted
+            }
+            return refreshed
+        case .openSystemSettings:
+            KeyInterceptor.shared.log("[XiaomiRemoteHIDMapper] 「输入监控」权限未授权，正在打开系统设置 → 隐私与安全性 → 输入监控")
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+                NSWorkspace.shared.open(url)
+            }
+            return .denied
+        }
     }
 
     /// 当前是否已成功打开 IOHIDManager 并具备「输入监控」权限以派发 5 键合成动作

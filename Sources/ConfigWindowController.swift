@@ -1,4 +1,7 @@
 import Cocoa
+import ApplicationServices
+import AVFoundation
+import ServiceManagement
 
 private final class FlippedClipDocumentView: NSView {
     override var isFlipped: Bool { true }
@@ -140,13 +143,8 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
     private var serverLLMCard: NSBox!
     private var llmLiveStatusLabel: NSTextField!
-    private var serverLLMEnabledCheckbox: NSButton!
-    private var serverLLMBaseURLField: NSTextField!
-    private var serverLLMModelField: NSTextField!
-    private var serverLLMAPIKeyField: NSSecureTextField!
     private var refreshServerLLMButton: NSButton!
-    private var syncServerLLMButton: NSButton!
-    private var serverLLMSyncStatusLabel: NSTextField!
+    private var openASRHubWebUIButton: NSButton!
 
     private var clientLLMCard: NSBox!
     private var clientLLMBaseURLField: NSTextField!
@@ -157,6 +155,14 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     private var clientLLMTestStatusLabel: NSTextField!
 
     // MARK: - Tab 3: 听写常规
+    private var operatingModeSegment: NSSegmentedControl!
+    private var operatingModeHintLabel: NSTextField!
+    private var launchAtLoginCheckbox: NSButton!
+    private var launchAtLoginStatusLabel: NSTextField!
+    private var accessibilityStatusLabel: NSTextField!
+    private var accessibilityActionButton: NSButton!
+    private var microphoneStatusLabel: NSTextField!
+    private var microphoneActionButton: NSButton!
     private var livePreviewCheckbox: NSButton!
     private var soundFeedbackCheckbox: NSButton!
     private var rawF5PassThroughCheckbox: NSButton!
@@ -170,9 +176,16 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     private var xiaomiDirectBLEEnabledCheckbox: NSButton!
     private var xiaomiCardStatusLabel: NSTextField!
     private var xiaomiBLEStatusLabel: NSTextField!
+    private var xiaomiBatteryPillBox: NSBox!
+    private var xiaomiBatteryPillLabel: NSTextField!
     private var xiaomiBLEReconnectButton: NSButton!
+    private var xiaomiInputMonitoringStatusLabel: NSTextField!
+    private var xiaomiInputMonitoringButton: NSButton!
+    private var xiaomiInputMonitoringHintLabel: NSTextField!
+    private var xiaomiInputMonitoringHintRow: NSStackView!
     private var xiaomiDetailContainer: NSStackView!
     private var xiaomiKeyMappingEnabledCheckbox: NSButton!
+    private var xiaomiDiagramView: XiaomiRemoteDiagramView!
     private var xiaomiPowerActionPopup: NSPopUpButton!
     private var xiaomiBackActionPopup: NSPopUpButton!
     private var xiaomiHomeActionPopup: NSPopUpButton!
@@ -202,17 +215,15 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
     private var windowSessionGeneration: UInt64 = 0
     private var refreshGeneration: UInt64 = 0
-    private var syncGeneration: UInt64 = 0
     private var clientLLMTestGeneration: UInt64 = 0
     private var loadedSnapshot: ASRConfigSnapshot?
     private var fetchedServerLLMConfig: ASRHubLLMServerConfig?
-    private var didUserEditServerLLMFields = false
     private var lastCheckedASRHubURL: String = ""
 
     private var activeHealthTask: URLSessionDataTask?
     private var activeFetchConfigTask: URLSessionDataTask?
-    private var activeSyncTask: URLSessionDataTask?
     private var activeClientLLMTestTask: URLSessionDataTask?
+    private var appDidBecomeActiveObserver: NSObjectProtocol?
 
     private let labelColumnWidth: CGFloat = 112
 
@@ -239,6 +250,20 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
         buildUI(in: window)
         loadFromConfig()
+
+        appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshPermissionsIfVisible()
+        }
+    }
+
+    deinit {
+        if let observer = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -256,23 +281,19 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         setErrorMessage(nil)
         healthStatusLabel.stringValue = ""
         healthStatusLabel.toolTip = nil
-        serverLLMSyncStatusLabel.stringValue = ""
-        serverLLMSyncStatusLabel.toolTip = nil
         clientLLMTestStatusLabel.stringValue = ""
         clientLLMTestStatusLabel.toolTip = nil
-        didUserEditServerLLMFields = false
+        launchAtLoginStatusLabel.stringValue = ""
+        launchAtLoginStatusLabel.toolTip = nil
         fetchedServerLLMConfig = nil
-        serverLLMEnabledCheckbox.state = .off
-        serverLLMBaseURLField.stringValue = ""
-        serverLLMModelField.stringValue = ""
-        serverLLMAPIKeyField.stringValue = ""
-        serverLLMAPIKeyField.placeholderString = "未读取服务端密钥状态，留空保持不变"
 
         saveButton.isEnabled = true
-        syncServerLLMButton.isEnabled = true
         refreshServerLLMButton.isEnabled = true
         testHealthButton.isEnabled = true
         testClientLLMButton.isEnabled = true
+        F5RelayPluginRegistry.shared.plugins.forEach { $0.handlePermissionRefresh() }
+        refreshSystemPermissions()
+        refreshLaunchAtLoginState()
         refreshPluginStatuses()
 
         for scrollView in tabScrollViews {
@@ -284,7 +305,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
 
-        refreshASRHubStatusAndLLMConfig(forceOverwriteFields: true)
+        refreshASRHubStatusAndLLMConfig()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -298,26 +319,34 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         updateCorruptedConfigBanner()
 
         let currentDisk = ASRConfig.shared.snapshot()
-        guard !ASRConfig.shared.hasCorruptedConfigOnDisk else { return }
-        if !hasLocalFormEdits(), (reloaded || currentDisk != loadedSnapshot) {
+        if !ASRConfig.shared.hasCorruptedConfigOnDisk,
+           !hasLocalFormEdits(),
+           (reloaded || currentDisk != loadedSnapshot) {
             let oldHubURL = loadedSnapshot?.normalizedASRHubBaseURL
             loadFromConfig()
             if oldHubURL != currentDisk.normalizedASRHubBaseURL {
-                refreshASRHubStatusAndLLMConfig(forceOverwriteFields: true)
+                refreshASRHubStatusAndLLMConfig()
             }
         }
+
+        refreshPermissionsIfVisible()
+    }
+
+    private func refreshPermissionsIfVisible() {
+        guard window?.isVisible == true else { return }
+        F5RelayPluginRegistry.shared.plugins.forEach { $0.handlePermissionRefresh() }
+        refreshSystemPermissions()
+        refreshLaunchAtLoginState()
+        refreshPluginStatuses()
     }
 
     private func cancelActiveRequests() {
         refreshGeneration &+= 1
-        syncGeneration &+= 1
         clientLLMTestGeneration &+= 1
         activeHealthTask?.cancel()
         activeHealthTask = nil
         activeFetchConfigTask?.cancel()
         activeFetchConfigTask = nil
-        activeSyncTask?.cancel()
-        activeSyncTask = nil
         activeClientLLMTestTask?.cancel()
         activeClientLLMTestTask = nil
     }
@@ -635,7 +664,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         routeStack.addArrangedSubview(makeDivider())
 
         llmSourceSegment = NSSegmentedControl(
-            labels: ["asr-hub 服务端 LLM", "客户端直连 LLM"],
+            labels: ["asr-hub 服务端润色", "客户端直连 LLM"],
             trackingMode: .selectOne,
             target: self,
             action: #selector(llmSourceChanged)
@@ -654,8 +683,11 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
         stack.addArrangedSubview(routeCard)
 
-        // Card 2a: asr-hub 服务端 LLM
-        let (serverBox, serverStack) = makeCard(title: "asr-hub 服务端 LLM 配置")
+        // Card 2a: asr-hub 服务端润色状态（只读）
+        let (serverBox, serverStack) = makeCard(
+            title: "asr-hub 服务端润色状态",
+            subtitle: "服务端 LLM 属于 asr-hub 实例自身配置，请通过 asr-hub Web 管理页维护，F5Relay 仅读取其就绪状态。"
+        )
         serverLLMCard = serverBox
 
         llmLiveStatusLabel = makeWrappingLabel(
@@ -665,55 +697,32 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         )
         serverStack.addArrangedSubview(llmLiveStatusLabel)
 
-        serverStack.addArrangedSubview(makeDivider())
-
-        serverLLMEnabledCheckbox = NSButton(
-            checkboxWithTitle: "服务端启用 LLM（同步自 asr-hub /api/config）",
-            target: self,
-            action: #selector(serverLLMFieldEdited)
-        )
-        serverStack.addArrangedSubview(makeIndentedRow(control: serverLLMEnabledCheckbox))
-
-        serverLLMBaseURLField = NSTextField()
-        serverLLMBaseURLField.placeholderString = ASRConfig.defaultClientLLMBaseURL
-        serverLLMBaseURLField.delegate = self
-        serverStack.addArrangedSubview(makeFormRow(label: "Base URL:", control: serverLLMBaseURLField))
-
-        serverLLMModelField = NSTextField()
-        serverLLMModelField.placeholderString = ASRConfig.defaultClientLLMModel
-        serverLLMModelField.delegate = self
-        serverStack.addArrangedSubview(makeFormRow(label: "Model:", control: serverLLMModelField))
-
-        serverLLMAPIKeyField = NSSecureTextField()
-        serverLLMAPIKeyField.placeholderString = "未读取服务端密钥状态，留空保持不变"
-        serverLLMAPIKeyField.delegate = self
-        serverStack.addArrangedSubview(makeFormRow(label: "API Key:", control: serverLLMAPIKeyField))
-
-        refreshServerLLMButton = NSButton(title: "刷新服务端配置", target: self, action: #selector(refreshServerLLMClicked))
+        refreshServerLLMButton = NSButton(title: "刷新状态", target: self, action: #selector(refreshServerLLMClicked))
         refreshServerLLMButton.bezelStyle = .rounded
         refreshServerLLMButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         refreshServerLLMButton.setContentHuggingPriority(.required, for: .horizontal)
 
-        syncServerLLMButton = NSButton(title: "同步保存到 asr-hub", target: self, action: #selector(syncServerLLMClicked))
-        syncServerLLMButton.bezelStyle = .rounded
-        syncServerLLMButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        syncServerLLMButton.setContentHuggingPriority(.required, for: .horizontal)
+        openASRHubWebUIButton = NSButton(title: "打开 asr-hub 管理页", target: self, action: #selector(openASRHubWebUIClicked))
+        openASRHubWebUIButton.bezelStyle = .rounded
+        openASRHubWebUIButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        openASRHubWebUIButton.setContentHuggingPriority(.required, for: .horizontal)
 
-        serverLLMSyncStatusLabel = makeTruncatingStatusLabel(fontSize: 11.5)
+        let serverActionSpacer = NSView()
+        serverActionSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
 
-        let serverActionRow = NSStackView(views: [refreshServerLLMButton, syncServerLLMButton, serverLLMSyncStatusLabel])
+        let serverActionRow = NSStackView(views: [refreshServerLLMButton, openASRHubWebUIButton, serverActionSpacer])
         serverActionRow.orientation = .horizontal
         serverActionRow.distribution = .fill
         serverActionRow.spacing = 8
         serverActionRow.alignment = .centerY
-        serverStack.addArrangedSubview(makeIndentedRow(control: serverActionRow))
+        serverStack.addArrangedSubview(serverActionRow)
 
         stack.addArrangedSubview(serverLLMCard)
 
         // Card 2b: 客户端直连 LLM
         let (clientBox, clientStack) = makeCard(
             title: "客户端直连 LLM 配置",
-            subtitle: "直接请求 OpenAI 兼容 Chat Completions 接口执行文本润色。"
+            subtitle: "由本机 Mac 直接请求 OpenAI 兼容 Chat Completions 接口执行文本润色（需填写本机可达地址）。"
         )
         clientLLMCard = clientBox
 
@@ -761,7 +770,82 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     // MARK: - Tab 3: 听写常规
 
     private func buildGeneralTab(into stack: NSStackView) {
-        // Card 1: 听写体验
+        // Card 1: 运行模式与启动
+        let (modeCard, modeStack) = makeCard(title: "运行模式与启动")
+
+        operatingModeSegment = NSSegmentedControl(
+            labels: ["闪电说听写", "微信中继"],
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(operatingModeChanged)
+        )
+        operatingModeSegment.segmentStyle = .rounded
+        modeStack.addArrangedSubview(makeFormRow(label: "运行模式:", control: operatingModeSegment, expandControl: false))
+
+        operatingModeHintLabel = makeWrappingLabel(
+            text: "",
+            fontSize: 11.5,
+            color: .secondaryLabelColor
+        )
+        modeStack.addArrangedSubview(makeIndentedRow(control: operatingModeHintLabel))
+
+        modeStack.addArrangedSubview(makeDivider())
+
+        launchAtLoginCheckbox = NSButton(
+            checkboxWithTitle: "登录 macOS 时自动启动 F5Relay",
+            target: self,
+            action: #selector(launchAtLoginChanged)
+        )
+        launchAtLoginCheckbox.setContentHuggingPriority(.required, for: .horizontal)
+        launchAtLoginCheckbox.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        launchAtLoginStatusLabel = makeTruncatingStatusLabel(fontSize: 11.5)
+
+        let loginRow = NSStackView(views: [launchAtLoginCheckbox, launchAtLoginStatusLabel])
+        loginRow.orientation = .horizontal
+        loginRow.distribution = .fill
+        loginRow.spacing = 10
+        loginRow.alignment = .centerY
+        modeStack.addArrangedSubview(loginRow)
+
+        stack.addArrangedSubview(modeCard)
+
+        // Card 2: 系统权限
+        let (permCard, permStack) = makeCard(
+            title: "系统权限",
+            subtitle: "辅助功能用于全局按键拦截与文本上屏，麦克风用于本机听写录音；已授权项自动隐藏操作按钮。"
+        )
+
+        accessibilityStatusLabel = makeTruncatingStatusLabel(fontSize: 12)
+        accessibilityActionButton = NSButton(title: "前往授权", target: self, action: #selector(accessibilityPermissionClicked))
+        accessibilityActionButton.bezelStyle = .rounded
+        accessibilityActionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        accessibilityActionButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        let accessibilityContent = NSStackView(views: [accessibilityStatusLabel, accessibilityActionButton])
+        accessibilityContent.orientation = .horizontal
+        accessibilityContent.distribution = .fill
+        accessibilityContent.spacing = 8
+        accessibilityContent.alignment = .centerY
+        accessibilityContent.detachesHiddenViews = true
+        permStack.addArrangedSubview(makeFormRow(label: "辅助功能权限:", control: accessibilityContent))
+
+        microphoneStatusLabel = makeTruncatingStatusLabel(fontSize: 12)
+        microphoneActionButton = NSButton(title: "请求授权", target: self, action: #selector(microphonePermissionClicked))
+        microphoneActionButton.bezelStyle = .rounded
+        microphoneActionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        microphoneActionButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        let microphoneContent = NSStackView(views: [microphoneStatusLabel, microphoneActionButton])
+        microphoneContent.orientation = .horizontal
+        microphoneContent.distribution = .fill
+        microphoneContent.spacing = 8
+        microphoneContent.alignment = .centerY
+        microphoneContent.detachesHiddenViews = true
+        permStack.addArrangedSubview(makeFormRow(label: "麦克风权限:", control: microphoneContent))
+
+        stack.addArrangedSubview(permCard)
+
+        // Card 3: 听写体验
         let (experienceCard, experienceStack) = makeCard(title: "听写体验")
 
         livePreviewCheckbox = NSButton(
@@ -899,26 +983,59 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         xiaomiDetailContainer.addArrangedSubview(makeDivider())
 
         xiaomiBLEStatusLabel = makeTruncatingStatusLabel(fontSize: 12)
+
+        let (batteryBox, batteryLabel) = makeBatteryPill()
+        xiaomiBatteryPillBox = batteryBox
+        xiaomiBatteryPillLabel = batteryLabel
+        xiaomiBatteryPillBox.isHidden = true
+
         xiaomiBLEReconnectButton = NSButton(title: "重新扫描连接", target: self, action: #selector(reconnectXiaomiBLEClicked))
         xiaomiBLEReconnectButton.bezelStyle = .rounded
         xiaomiBLEReconnectButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         xiaomiBLEReconnectButton.setContentHuggingPriority(.required, for: .horizontal)
 
-        let xiaomiStatusContent = NSStackView(views: [xiaomiBLEStatusLabel, xiaomiBLEReconnectButton])
+        let xiaomiStatusContent = NSStackView(views: [xiaomiBLEStatusLabel, xiaomiBatteryPillBox, xiaomiBLEReconnectButton])
         xiaomiStatusContent.orientation = .horizontal
         xiaomiStatusContent.distribution = .fill
         xiaomiStatusContent.spacing = 8
         xiaomiStatusContent.alignment = .centerY
+        xiaomiStatusContent.detachesHiddenViews = true
         xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "蓝牙连接状态:", control: xiaomiStatusContent))
 
         let xiaomiSayAllHint = makeWrappingLabel(
-            text: "提示：蓝牙 ATVV 为单宿主连接，开启直连模式时请先退出 SayAll；5 键自定义映射需授予「输入监控」权限（未授权时自动保留原生按键）。",
+            text: "蓝牙 ATVV 为单宿主连接，开启直连模式时请先退出 SayAll。",
             fontSize: 11.5,
-            color: .systemOrange
+            color: .secondaryLabelColor
         )
         xiaomiDetailContainer.addArrangedSubview(makeIndentedRow(control: xiaomiSayAllHint))
 
         xiaomiDetailContainer.addArrangedSubview(makeDivider())
+
+        xiaomiInputMonitoringStatusLabel = makeTruncatingStatusLabel(fontSize: 12)
+        xiaomiInputMonitoringButton = NSButton(
+            title: "请求授权",
+            target: self,
+            action: #selector(xiaomiInputMonitoringActionClicked)
+        )
+        xiaomiInputMonitoringButton.bezelStyle = .rounded
+        xiaomiInputMonitoringButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        xiaomiInputMonitoringButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        let xiaomiInputMonitoringContent = NSStackView(views: [xiaomiInputMonitoringStatusLabel, xiaomiInputMonitoringButton])
+        xiaomiInputMonitoringContent.orientation = .horizontal
+        xiaomiInputMonitoringContent.distribution = .fill
+        xiaomiInputMonitoringContent.spacing = 8
+        xiaomiInputMonitoringContent.alignment = .centerY
+        xiaomiInputMonitoringContent.detachesHiddenViews = true
+        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "输入监控权限:", control: xiaomiInputMonitoringContent))
+
+        xiaomiInputMonitoringHintLabel = makeWrappingLabel(
+            text: "",
+            fontSize: 11.5,
+            color: .secondaryLabelColor
+        )
+        xiaomiInputMonitoringHintRow = makeIndentedRow(control: xiaomiInputMonitoringHintLabel)
+        xiaomiDetailContainer.addArrangedSubview(xiaomiInputMonitoringHintRow)
 
         xiaomiKeyMappingEnabledCheckbox = NSButton(
             checkboxWithTitle: "启用遥控器常用按键映射（屏蔽物理 F5 与电源休眠）",
@@ -927,20 +1044,20 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         )
         xiaomiDetailContainer.addArrangedSubview(xiaomiKeyMappingEnabledCheckbox)
 
-        xiaomiPowerActionPopup = makeXiaomiActionPopup()
-        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "电源键:", control: xiaomiPowerActionPopup))
+        xiaomiPowerActionPopup = makeXiaomiActionPopup(diagramKey: .power)
+        xiaomiBackActionPopup = makeXiaomiActionPopup(diagramKey: .back)
+        xiaomiHomeActionPopup = makeXiaomiActionPopup(diagramKey: .home)
+        xiaomiMenuActionPopup = makeXiaomiActionPopup(diagramKey: .menu)
+        xiaomiTVActionPopup = makeXiaomiActionPopup(diagramKey: .tv)
 
-        xiaomiBackActionPopup = makeXiaomiActionPopup()
-        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "返回键:", control: xiaomiBackActionPopup))
-
-        xiaomiHomeActionPopup = makeXiaomiActionPopup()
-        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "主页键:", control: xiaomiHomeActionPopup))
-
-        xiaomiTVActionPopup = makeXiaomiActionPopup()
-        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "TV 键:", control: xiaomiTVActionPopup))
-
-        xiaomiMenuActionPopup = makeXiaomiActionPopup()
-        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "菜单键:", control: xiaomiMenuActionPopup))
+        xiaomiDiagramView = XiaomiRemoteDiagramView(
+            powerPopup: xiaomiPowerActionPopup,
+            backPopup: xiaomiBackActionPopup,
+            homePopup: xiaomiHomeActionPopup,
+            menuPopup: xiaomiMenuActionPopup,
+            tvPopup: xiaomiTVActionPopup
+        )
+        xiaomiDetailContainer.addArrangedSubview(xiaomiDiagramView)
 
         stack.addArrangedSubview(
             makePluginCard(
@@ -1327,8 +1444,42 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
-    private func makeXiaomiActionPopup() -> NSPopUpButton {
+    private func makeBatteryPill() -> (box: NSBox, label: NSTextField) {
+        let box = NSBox()
+        box.boxType = .custom
+        box.cornerRadius = 5
+        box.borderWidth = 1
+        box.borderColor = NSColor.systemGreen.withAlphaComponent(0.35)
+        box.fillColor = NSColor.systemGreen.withAlphaComponent(0.12)
+        box.contentViewMargins = .zero
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.setContentHuggingPriority(.required, for: .horizontal)
+        box.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let label = NSTextField(labelWithString: "")
+        label.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        label.textColor = .systemGreen
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        if let contentView = box.contentView {
+            contentView.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
+                label.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
+                label.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
+                label.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -2)
+            ])
+        }
+        return (box, label)
+    }
+
+    private func makeXiaomiActionPopup(diagramKey: XiaomiRemoteDiagramKey) -> NSPopUpButton {
         let popup = NSPopUpButton()
+        popup.target = self
+        popup.action = #selector(xiaomiActionPopupChanged(_:))
+        popup.tag = XiaomiRemoteDiagramKey.allCases.firstIndex(of: diagramKey) ?? 0
         for action in XiaomiRemoteButtonAction.allCases {
             popup.addItem(withTitle: action.displayName)
             popup.lastItem?.representedObject = action.rawValue
@@ -1350,6 +1501,81 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         return action
     }
     #endif
+
+    // MARK: - Live System Permissions & Launch at Login
+
+    private func refreshSystemPermissions() {
+        if accessibilityStatusLabel != nil {
+            let trusted = AXIsProcessTrusted()
+            if trusted {
+                accessibilityStatusLabel.stringValue = "已授权"
+                accessibilityStatusLabel.toolTip = "已授权"
+                accessibilityStatusLabel.textColor = .systemGreen
+                accessibilityActionButton.isHidden = true
+            } else {
+                let text = "未授权（用于全局快捷键与自动上屏）"
+                accessibilityStatusLabel.stringValue = text
+                accessibilityStatusLabel.toolTip = text
+                accessibilityStatusLabel.textColor = .systemOrange
+                accessibilityActionButton.title = "前往授权"
+                accessibilityActionButton.isHidden = false
+            }
+        }
+
+        if microphoneStatusLabel != nil {
+            let status = AVCaptureDevice.authorizationStatus(for: .audio)
+            switch status {
+            case .authorized:
+                microphoneStatusLabel.stringValue = "已授权"
+                microphoneStatusLabel.toolTip = "已授权"
+                microphoneStatusLabel.textColor = .systemGreen
+                microphoneActionButton.isHidden = true
+            case .notDetermined:
+                let text = "未请求（用于本机麦克风录音）"
+                microphoneStatusLabel.stringValue = text
+                microphoneStatusLabel.toolTip = text
+                microphoneStatusLabel.textColor = .systemOrange
+                microphoneActionButton.title = "请求授权"
+                microphoneActionButton.isHidden = false
+            case .denied, .restricted:
+                let text = "未授权（用于本机麦克风录音）"
+                microphoneStatusLabel.stringValue = text
+                microphoneStatusLabel.toolTip = text
+                microphoneStatusLabel.textColor = .systemOrange
+                microphoneActionButton.title = "打开设置"
+                microphoneActionButton.isHidden = false
+            @unknown default:
+                let text = "未知状态（用于本机麦克风录音）"
+                microphoneStatusLabel.stringValue = text
+                microphoneStatusLabel.toolTip = text
+                microphoneStatusLabel.textColor = .systemOrange
+                microphoneActionButton.title = "打开设置"
+                microphoneActionButton.isHidden = false
+            }
+        }
+    }
+
+    private func refreshLaunchAtLoginState() {
+        guard launchAtLoginCheckbox != nil else { return }
+        if #available(macOS 13.0, *) {
+            let status = SMAppService.mainApp.status
+            launchAtLoginCheckbox.isEnabled = true
+            launchAtLoginCheckbox.state = (status == .enabled) ? .on : .off
+            if status == .requiresApproval {
+                launchAtLoginStatusLabel.textColor = .systemOrange
+                launchAtLoginStatusLabel.stringValue = "需在系统设置 → 登录项中允许"
+                launchAtLoginStatusLabel.toolTip = launchAtLoginStatusLabel.stringValue
+            } else if launchAtLoginStatusLabel.textColor != .systemRed {
+                launchAtLoginStatusLabel.stringValue = ""
+                launchAtLoginStatusLabel.toolTip = nil
+            }
+        } else {
+            launchAtLoginCheckbox.isEnabled = false
+            launchAtLoginCheckbox.state = .off
+            launchAtLoginStatusLabel.textColor = .secondaryLabelColor
+            launchAtLoginStatusLabel.stringValue = "需 macOS 13+"
+        }
+    }
 
     // MARK: - Live Plugin Status
 
@@ -1382,6 +1608,59 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             xiaomiCardStatusLabel?.stringValue = text
             xiaomiCardStatusLabel?.toolTip = text
             xiaomiCardStatusLabel?.textColor = color
+
+            if xiaomiBatteryPillBox != nil {
+                if isChecked, let percent = XiaomiRemotePlugin.shared.batteryPercent {
+                    let pillColor: NSColor = percent <= 20 ? .systemOrange : .systemGreen
+                    xiaomiBatteryPillLabel.stringValue = "🔋 \(percent)%"
+                    xiaomiBatteryPillLabel.textColor = pillColor
+                    xiaomiBatteryPillBox.fillColor = pillColor.withAlphaComponent(0.12)
+                    xiaomiBatteryPillBox.borderColor = pillColor.withAlphaComponent(0.35)
+                    xiaomiBatteryPillBox.toolTip = "小米遥控器当前电量 \(percent)%"
+                    xiaomiBatteryPillBox.isHidden = false
+                } else {
+                    xiaomiBatteryPillBox.isHidden = true
+                }
+            }
+
+            if xiaomiBLEReconnectButton != nil {
+                xiaomiBLEReconnectButton.title = XiaomiRemotePlugin.shared.isBluetoothUnauthorized
+                    ? "打开蓝牙设置"
+                    : "重新扫描连接"
+            }
+        }
+
+        if xiaomiInputMonitoringStatusLabel != nil {
+            let inputStatus = XiaomiRemotePlugin.shared.currentInputMonitoringStatus
+            let keyMappingOn = (xiaomiKeyMappingEnabledCheckbox?.state == .on)
+
+            switch inputStatus {
+            case .granted:
+                xiaomiInputMonitoringStatusLabel.stringValue = "已授权"
+                xiaomiInputMonitoringStatusLabel.toolTip = "已授权"
+                xiaomiInputMonitoringStatusLabel.textColor = .systemGreen
+                xiaomiInputMonitoringButton.isHidden = true
+                xiaomiInputMonitoringHintLabel.stringValue = ""
+                xiaomiInputMonitoringHintRow.isHidden = true
+            case .notDetermined:
+                let statusText = "未请求（用于 5 键映射）"
+                xiaomiInputMonitoringStatusLabel.stringValue = statusText
+                xiaomiInputMonitoringStatusLabel.toolTip = statusText
+                xiaomiInputMonitoringStatusLabel.textColor = .systemOrange
+                xiaomiInputMonitoringButton.title = "请求授权"
+                xiaomiInputMonitoringButton.isHidden = false
+                xiaomiInputMonitoringHintLabel.stringValue = "点击「请求授权」触发系统授权弹窗；未授权时自动保留返回/主页/菜单/TV 原生按键。"
+                xiaomiInputMonitoringHintRow.isHidden = !keyMappingOn
+            case .denied:
+                let statusText = "未授权（用于 5 键映射）"
+                xiaomiInputMonitoringStatusLabel.stringValue = statusText
+                xiaomiInputMonitoringStatusLabel.toolTip = statusText
+                xiaomiInputMonitoringStatusLabel.textColor = .systemOrange
+                xiaomiInputMonitoringButton.title = "打开系统设置"
+                xiaomiInputMonitoringButton.isHidden = false
+                xiaomiInputMonitoringHintLabel.stringValue = "请在「系统设置 → 隐私与安全性 → 输入监控」中勾选 F5Relay；若勾选后未立即生效，重启 F5Relay 即可。"
+                xiaomiInputMonitoringHintRow.isHidden = !keyMappingOn
+            }
         }
         #endif
 
@@ -1396,17 +1675,15 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
     private func loadFromConfig() {
         let cfg = ASRConfig.shared.snapshot()
-        applyLocalConfigToForm(cfg, clearServerLLMAPIKey: true)
+        applyLocalConfigToForm(cfg)
     }
 
-    private func applyLocalConfigToForm(_ cfg: ASRConfigSnapshot, clearServerLLMAPIKey: Bool) {
+    private func applyLocalConfigToForm(_ cfg: ASRConfigSnapshot) {
         loadedSnapshot = cfg
 
         backendSegment.selectedSegment = (cfg.backendType == .asrHub) ? 0 : 1
         asrHubURLField.stringValue = cfg.asrHubBaseURL
-        if clearServerLLMAPIKey {
-            lastCheckedASRHubURL = cfg.normalizedASRHubBaseURL
-        }
+        lastCheckedASRHubURL = cfg.normalizedASRHubBaseURL
 
         if let idx = ASRHubProvider.allCases.firstIndex(of: cfg.asrHubProvider) {
             providerPopup.selectItem(at: idx)
@@ -1428,10 +1705,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         clientLLMAPIKeyField.stringValue = cfg.clientLLMAPIKey
         clientLLMSystemPromptTextView.string = cfg.normalizedClientLLMSystemPrompt
 
-        if clearServerLLMAPIKey {
-            serverLLMAPIKeyField.stringValue = ""
-        }
-
+        operatingModeSegment.selectedSegment = (cfg.operatingMode == .asr) ? 0 : 1
         livePreviewCheckbox.state = cfg.livePreviewEnabled ? .on : .off
         soundFeedbackCheckbox.state = cfg.soundFeedbackEnabled ? .on : .off
         rawF5PassThroughCheckbox.state = cfg.isRawF5PassThrough ? .on : .off
@@ -1461,6 +1735,8 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
         updateCorruptedConfigBanner()
         updateSectionState()
+        refreshSystemPermissions()
+        refreshLaunchAtLoginState()
         refreshPluginStatuses()
     }
 
@@ -1544,6 +1820,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         let rawPrompt = clientLLMSystemPromptTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
         let clientPrompt = rawPrompt.isEmpty ? ASRConfig.defaultClientLLMSystemPrompt : rawPrompt
 
+        let operatingMode: OperatingMode = (operatingModeSegment.selectedSegment == 0) ? .asr : .wechatRelay
         let livePreviewEnabled = (livePreviewCheckbox.state == .on)
         let soundFeedbackEnabled = (soundFeedbackCheckbox.state == .on)
         let rawF5PassThrough = (rawF5PassThroughCheckbox.state == .on)
@@ -1591,7 +1868,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         let keyboardAvoidRemote = (keyboardAvoidRemoteMicCheckbox.state == .on)
 
         return ASRConfigSnapshot(
-            operatingMode: base.operatingMode,
+            operatingMode: operatingMode,
             backendType: backendType,
             asrHubBaseURL: hubURL.isEmpty ? ASRConfig.defaultASRHubBaseURL : hubURL,
             asrHubProvider: provider,
@@ -1654,6 +1931,12 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             return editedVal
         }
 
+        let resolvedOperatingMode = resolveExtra(
+            label: "运行模式",
+            loadedVal: loaded.operatingMode,
+            editedVal: edited.operatingMode,
+            diskVal: latestDisk.operatingMode
+        )
         let resolvedPrompt = resolveExtra(
             label: "客户端直连 LLM 润色提示词",
             loadedVal: loaded.normalizedClientLLMSystemPrompt,
@@ -1680,7 +1963,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         )
 
         let merged = ASRConfigSnapshot(
-            operatingMode: baseMerged.operatingMode,
+            operatingMode: resolvedOperatingMode,
             backendType: baseMerged.backendType,
             asrHubBaseURL: baseMerged.asrHubBaseURL,
             asrHubProvider: baseMerged.asrHubProvider,
@@ -1720,7 +2003,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     private func hasLocalFormEdits() -> Bool {
         guard let loaded = loadedSnapshot else { return false }
         let edited = buildFormSnapshot(basedOn: loaded)
-        return edited != loaded || didUserEditServerLLMFields
+        return edited != loaded
     }
 
     private func updateSectionState() {
@@ -1746,12 +2029,22 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         serverLLMCard.alphaValue = llmAlpha
         clientLLMCard.alphaValue = llmAlpha
 
+        let isASRMode = (operatingModeSegment.selectedSegment == 0)
+        operatingModeHintLabel.stringValue = isASRMode
+            ? "按下快捷键直接在线语音转文字并自动上屏。"
+            : "将物理 F5 / 听写键中继为 Fn+Space 触发微信语音输入。"
+        livePreviewCheckbox.alphaValue = isASRMode ? 1.0 : 0.65
+
         #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
         let xiaomiOn = (xiaomiDirectBLEEnabledCheckbox.state == .on)
         let xiaomiMappingOn = (xiaomiKeyMappingEnabledCheckbox.state == .on)
         xiaomiDetailContainer.isHidden = !xiaomiOn
         xiaomiBLEReconnectButton.isEnabled = xiaomiOn
         xiaomiBLEStatusLabel.alphaValue = xiaomiOn ? 1.0 : 0.65
+        xiaomiInputMonitoringButton.isEnabled = xiaomiOn
+        xiaomiInputMonitoringStatusLabel.alphaValue = xiaomiOn ? 1.0 : 0.65
+        xiaomiDiagramView.isSectionEnabled = xiaomiOn
+        xiaomiDiagramView.isKeyMappingEnabled = xiaomiMappingOn
 
         let xiaomiPopupAlpha: CGFloat = (xiaomiOn && xiaomiMappingOn) ? 1.0 : 0.65
         for popup in [xiaomiPowerActionPopup, xiaomiBackActionPopup, xiaomiHomeActionPopup, xiaomiTVActionPopup, xiaomiMenuActionPopup] {
@@ -1783,9 +2076,9 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         refreshPluginStatuses()
     }
 
-    // MARK: - Async Health & Server LLM Sync
+    // MARK: - Async Health & Server LLM Status (Read-Only)
 
-    private func refreshASRHubStatusAndLLMConfig(forceOverwriteFields: Bool) {
+    private func refreshASRHubStatusAndLLMConfig() {
         activeHealthTask?.cancel()
         activeHealthTask = nil
         activeFetchConfigTask?.cancel()
@@ -1799,7 +2092,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             healthStatusLabel.stringValue = "请先填写 Base URL"
             healthStatusLabel.toolTip = healthStatusLabel.stringValue
             llmLiveStatusLabel.textColor = .systemOrange
-            llmLiveStatusLabel.stringValue = "⚠️ 未填写 asr-hub Base URL，无法读取服务端 LLM 状态"
+            llmLiveStatusLabel.stringValue = "未填写 asr-hub 地址，无法读取服务端 LLM 状态"
             return
         }
 
@@ -1814,7 +2107,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         healthStatusLabel.stringValue = "检测中..."
         healthStatusLabel.toolTip = nil
         llmLiveStatusLabel.textColor = .secondaryLabelColor
-        llmLiveStatusLabel.stringValue = "正在读取 asr-hub 服务端 LLM 配置..."
+        llmLiveStatusLabel.stringValue = "正在检测 asr-hub 服务端 LLM 状态..."
 
         activeHealthTask = ASRClient.shared.checkHealth(baseURL: rawURL) { [weak self] status in
             guard let self = self,
@@ -1852,158 +2145,30 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             case .success(let serverCfg):
                 self.fetchedServerLLMConfig = serverCfg
                 self.onServerLLMConfigUpdated?(serverCfg)
-                self.applyFetchedServerLLMConfig(serverCfg, forceOverwriteFields: forceOverwriteFields)
+                self.applyFetchedServerLLMConfig(serverCfg)
             case .failure(let error):
                 if case .cancelled = error { return }
                 self.fetchedServerLLMConfig = nil
                 self.onServerLLMConfigUpdated?(nil)
                 self.llmLiveStatusLabel.textColor = .systemOrange
-                self.llmLiveStatusLabel.stringValue = "⚠️ 无法读取服务端 LLM 配置: \(error.localizedDescription)"
+                self.llmLiveStatusLabel.stringValue = "无法连接 asr-hub：\(error.localizedDescription)"
             }
         }
     }
 
-    private func applyFetchedServerLLMConfig(_ cfg: ASRHubLLMServerConfig, forceOverwriteFields: Bool) {
-        if forceOverwriteFields || !didUserEditServerLLMFields {
-            serverLLMEnabledCheckbox.state = cfg.enabled ? .on : .off
-            serverLLMBaseURLField.stringValue = cfg.baseURL
-            serverLLMModelField.stringValue = cfg.model
-            serverLLMAPIKeyField.stringValue = ""
-            didUserEditServerLLMFields = false
-        }
-
-        if !cfg.maskedAPIKey.isEmpty {
-            serverLLMAPIKeyField.placeholderString = "已配置: \(cfg.maskedAPIKey)，留空保持不变"
-        } else {
-            serverLLMAPIKeyField.placeholderString = "未配置，请填写密钥"
-        }
-
+    private func applyFetchedServerLLMConfig(_ cfg: ASRHubLLMServerConfig) {
+        let modelDesc = cfg.model.trimmingCharacters(in: .whitespacesAndNewlines)
         if cfg.isConfigured {
-            let keyDesc = cfg.maskedAPIKey.isEmpty ? "无" : cfg.maskedAPIKey
             llmLiveStatusLabel.textColor = .systemGreen
-            llmLiveStatusLabel.stringValue = "✅ 服务端已配置: \(cfg.model) @ \(cfg.baseURL) (密钥: \(keyDesc))"
-        } else if !cfg.enabled && !cfg.model.isEmpty {
-            let endpointDesc = cfg.baseURL.isEmpty ? "未填地址" : cfg.baseURL
+            llmLiveStatusLabel.stringValue = modelDesc.isEmpty
+                ? "已就绪 · 服务端已启用 LLM"
+                : "已就绪 · 服务端已启用 LLM（模型：\(modelDesc)）"
+        } else if !cfg.enabled {
             llmLiveStatusLabel.textColor = .systemOrange
-            llmLiveStatusLabel.stringValue = "⚠️ 服务端 LLM 未启用 (\(cfg.model) @ \(endpointDesc))"
+            llmLiveStatusLabel.stringValue = "未启用 · 请在 asr-hub 管理页开启 LLM 润色"
         } else {
             llmLiveStatusLabel.textColor = .systemOrange
-            llmLiveStatusLabel.stringValue = "⚠️ 服务端 LLM 未配置 / 未启用"
-        }
-    }
-
-    private func hasPendingServerLLMModifications() -> Bool {
-        let currentEnabled = (serverLLMEnabledCheckbox.state == .on)
-        let currentURL = serverLLMBaseURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let currentModel = serverLLMModelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let newKey = serverLLMAPIKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if let fetched = fetchedServerLLMConfig {
-            return currentEnabled != fetched.enabled
-                || currentURL != fetched.baseURL
-                || currentModel != fetched.model
-                || !newKey.isEmpty
-        }
-        return didUserEditServerLLMFields
-    }
-
-    private func syncServerLLMToHub(closeWindowOnSuccess: Bool) {
-        let hubURL = asrHubURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let llmURL = serverLLMBaseURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let llmModel = serverLLMModelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let llmKey = serverLLMAPIKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let llmEnabled = (serverLLMEnabledCheckbox.state == .on)
-
-        guard !hubURL.isEmpty else {
-            let msg = "❌ 请先填写 asr-hub Base URL"
-            serverLLMSyncStatusLabel.textColor = .systemRed
-            serverLLMSyncStatusLabel.stringValue = msg
-            serverLLMSyncStatusLabel.toolTip = msg
-            if closeWindowOnSuccess {
-                selectTab(.asr)
-                setErrorMessage("请先填写 asr-hub Base URL")
-                window?.makeFirstResponder(asrHubURLField)
-            }
-            return
-        }
-
-        if fetchedServerLLMConfig == nil && llmURL.isEmpty && llmModel.isEmpty {
-            let msg = "请先等待服务端配置加载完成，或手动填写 LLM 地址与模型"
-            serverLLMSyncStatusLabel.textColor = .systemRed
-            serverLLMSyncStatusLabel.stringValue = "❌ \(msg)"
-            serverLLMSyncStatusLabel.toolTip = msg
-            selectTab(.llm)
-            setErrorMessage(msg)
-            return
-        }
-
-        if llmEnabled && (llmURL.isEmpty || llmModel.isEmpty) {
-            let msg = "启用服务端 LLM 时请填写 LLM Base URL 与 Model"
-            serverLLMSyncStatusLabel.textColor = .systemRed
-            serverLLMSyncStatusLabel.stringValue = "❌ \(msg)"
-            serverLLMSyncStatusLabel.toolTip = msg
-            if closeWindowOnSuccess {
-                selectTab(.llm)
-                setErrorMessage(msg)
-                window?.makeFirstResponder(llmURL.isEmpty ? serverLLMBaseURLField : serverLLMModelField)
-            }
-            return
-        }
-
-        activeSyncTask?.cancel()
-        activeSyncTask = nil
-        syncGeneration &+= 1
-        let currentSyncGen = syncGeneration
-        let sessionGen = windowSessionGeneration
-
-        syncServerLLMButton.isEnabled = false
-        saveButton.isEnabled = false
-        serverLLMSyncStatusLabel.textColor = .secondaryLabelColor
-        serverLLMSyncStatusLabel.stringValue = "同步中..."
-        serverLLMSyncStatusLabel.toolTip = nil
-
-        activeSyncTask = ASRClient.shared.updateASRHubLLMConfig(
-            baseURL: hubURL,
-            enabled: llmEnabled,
-            llmBaseURL: llmURL.isEmpty ? nil : llmURL,
-            model: llmModel.isEmpty ? nil : llmModel,
-            apiKey: llmKey.isEmpty ? nil : llmKey
-        ) { [weak self] result in
-            guard let self = self,
-                  sessionGen == self.windowSessionGeneration,
-                  currentSyncGen == self.syncGeneration else { return }
-            self.activeSyncTask = nil
-            self.syncServerLLMButton.isEnabled = true
-            self.saveButton.isEnabled = true
-
-            switch result {
-            case .success(let updated):
-                self.fetchedServerLLMConfig = updated
-                self.didUserEditServerLLMFields = false
-                self.applyFetchedServerLLMConfig(updated, forceOverwriteFields: true)
-                let okMsg = "✅ 已同步到 asr-hub"
-                self.serverLLMSyncStatusLabel.textColor = .systemGreen
-                self.serverLLMSyncStatusLabel.stringValue = okMsg
-                self.serverLLMSyncStatusLabel.toolTip = okMsg
-                self.onServerLLMConfigUpdated?(updated)
-                self.onSaved?()
-                if closeWindowOnSuccess {
-                    self.setErrorMessage(nil)
-                    self.window?.close()
-                }
-            case .failure(let error):
-                if case .cancelled = error { return }
-                let failShort = "❌ 同步失败"
-                self.serverLLMSyncStatusLabel.textColor = .systemRed
-                self.serverLLMSyncStatusLabel.stringValue = failShort
-                self.serverLLMSyncStatusLabel.toolTip = error.localizedDescription
-                if closeWindowOnSuccess {
-                    self.selectTab(.llm)
-                    self.setErrorMessage("本地设置已保存，但同步 asr-hub LLM 失败: \(error.localizedDescription)")
-                } else {
-                    self.setErrorMessage("同步 asr-hub LLM 失败: \(error.localizedDescription)")
-                }
-            }
+            llmLiveStatusLabel.stringValue = "未就绪 · 请在 asr-hub 管理页完善 LLM 配置"
         }
     }
 
@@ -2012,32 +2177,16 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     func controlTextDidChange(_ obj: Notification) {
         guard let field = obj.object as? NSTextField else { return }
         if field === asrHubURLField {
-            // 切换目标 asr-hub 地址时清空旧服务器快照与修改标记，防止将 Hub A 的配置误推到 Hub B
             fetchedServerLLMConfig = nil
-            didUserEditServerLLMFields = false
             refreshGeneration &+= 1
-            syncGeneration &+= 1
             activeHealthTask?.cancel()
             activeHealthTask = nil
             activeFetchConfigTask?.cancel()
             activeFetchConfigTask = nil
-            activeSyncTask?.cancel()
-            activeSyncTask = nil
             testHealthButton.isEnabled = true
             refreshServerLLMButton.isEnabled = true
-            syncServerLLMButton.isEnabled = true
-            saveButton.isEnabled = true
-            serverLLMEnabledCheckbox.state = .off
-            serverLLMBaseURLField.stringValue = ""
-            serverLLMModelField.stringValue = ""
-            serverLLMAPIKeyField.stringValue = ""
-            serverLLMAPIKeyField.placeholderString = "请刷新读取新服务端配置"
-            serverLLMSyncStatusLabel.stringValue = ""
-            serverLLMSyncStatusLabel.toolTip = nil
             llmLiveStatusLabel.textColor = .secondaryLabelColor
-            llmLiveStatusLabel.stringValue = "asr-hub 地址已变更，结束编辑或点击刷新以读取服务端 LLM 配置"
-        } else if field === serverLLMBaseURLField || field === serverLLMModelField || field === serverLLMAPIKeyField {
-            didUserEditServerLLMFields = true
+            llmLiveStatusLabel.stringValue = "asr-hub 地址已变更，结束编辑或点击「刷新状态」以读取最新服务端状态"
         } else if field === remoteInputDeviceField {
             syncRemoteDevicePopupSelection(for: remoteInputDeviceField.stringValue)
         }
@@ -2048,7 +2197,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         if field === asrHubURLField {
             let trimmed = asrHubURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty && trimmed != lastCheckedASRHubURL {
-                refreshASRHubStatusAndLLMConfig(forceOverwriteFields: true)
+                refreshASRHubStatusAndLLMConfig()
             }
         }
     }
@@ -2068,7 +2217,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         }
         updateSectionState()
         if isHub && fetchedServerLLMConfig == nil {
-            refreshASRHubStatusAndLLMConfig(forceOverwriteFields: false)
+            refreshASRHubStatusAndLLMConfig()
         }
     }
 
@@ -2080,8 +2229,50 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         updateSectionState()
     }
 
-    @objc private func serverLLMFieldEdited() {
-        didUserEditServerLLMFields = true
+    @objc private func operatingModeChanged() {
+        updateSectionState()
+    }
+
+    @objc private func launchAtLoginChanged() {
+        if #available(macOS 13.0, *) {
+            do {
+                if launchAtLoginCheckbox.state == .on {
+                    try SMAppService.mainApp.register()
+                } else {
+                    try SMAppService.mainApp.unregister()
+                }
+                launchAtLoginStatusLabel.textColor = .secondaryLabelColor
+                launchAtLoginStatusLabel.stringValue = ""
+                launchAtLoginStatusLabel.toolTip = nil
+            } catch {
+                KeyInterceptor.shared.log("[ConfigWindow] 切换开机自启失败: \(error)")
+                launchAtLoginStatusLabel.textColor = .systemRed
+                launchAtLoginStatusLabel.stringValue = "操作失败，请在系统设置中调整"
+                launchAtLoginStatusLabel.toolTip = error.localizedDescription
+            }
+            refreshLaunchAtLoginState()
+        }
+    }
+
+    @objc private func accessibilityPermissionClicked() {
+        let options: NSDictionary = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(options)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func microphonePermissionClicked() {
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        if status == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.refreshSystemPermissions()
+                }
+            }
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
@@ -2089,7 +2280,18 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         updateSectionState()
     }
 
+    @objc private func xiaomiActionPopupChanged(_ sender: NSPopUpButton) {
+        let allKeys = XiaomiRemoteDiagramKey.allCases
+        if sender.tag >= 0, sender.tag < allKeys.count {
+            xiaomiDiagramView.flashHighlight(for: allKeys[sender.tag])
+        }
+    }
+
     @objc private func reconnectXiaomiBLEClicked() {
+        if XiaomiRemotePlugin.shared.isBluetoothUnauthorized {
+            XiaomiRemotePlugin.shared.openBluetoothPrivacySettings()
+            return
+        }
         let savedEnabled = ASRConfig.shared.snapshot().xiaomiDirectBLEEnabled
         if savedEnabled {
             F5RelayPluginRegistry.shared.handleReconnectRequest(pluginID: Self.xiaomiPluginID)
@@ -2099,6 +2301,11 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             xiaomiBLEStatusLabel.stringValue = "请先点击「保存并生效」以启用小米蓝牙直连"
             xiaomiBLEStatusLabel.toolTip = xiaomiBLEStatusLabel.stringValue
         }
+    }
+
+    @objc private func xiaomiInputMonitoringActionClicked() {
+        _ = XiaomiRemotePlugin.shared.requestOrOpenInputMonitoringPermission()
+        refreshPluginStatuses()
     }
     #endif
 
@@ -2120,17 +2327,24 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     @objc private func testASRHubHealthClicked() {
-        refreshASRHubStatusAndLLMConfig(forceOverwriteFields: false)
+        refreshASRHubStatusAndLLMConfig()
     }
 
     @objc private func refreshServerLLMClicked() {
-        serverLLMSyncStatusLabel.stringValue = ""
-        refreshASRHubStatusAndLLMConfig(forceOverwriteFields: true)
+        refreshASRHubStatusAndLLMConfig()
     }
 
-    @objc private func syncServerLLMClicked() {
+    @objc private func openASRHubWebUIClicked() {
+        let rawURL = asrHubURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = URL(string: rawURL),
+              let scheme = parsed.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              parsed.host != nil else {
+            setErrorMessage("请先在「语音识别」标签页填写有效的 http:// 或 https:// asr-hub 地址")
+            return
+        }
         setErrorMessage(nil)
-        syncServerLLMToHub(closeWindowOnSuccess: false)
+        NSWorkspace.shared.open(parsed)
     }
 
     @objc private func testClientLLMClicked() {
@@ -2221,12 +2435,10 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     @objc private func resetDefaults() {
         cancelActiveRequests()
         fetchedServerLLMConfig = nil
-        didUserEditServerLLMFields = false
         lastCheckedASRHubURL = ""
 
         testHealthButton.isEnabled = true
         refreshServerLLMButton.isEnabled = true
-        syncServerLLMButton.isEnabled = true
         testClientLLMButton.isEnabled = true
         saveButton.isEnabled = true
 
@@ -2236,13 +2448,6 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         providerPopup.selectItem(at: 0)
         polishCheckbox.state = defaults.llmPolishEnabled ? .on : .off
         llmSourceSegment.selectedSegment = (backendSegment.selectedSegment == 0) ? 0 : 1
-        serverLLMEnabledCheckbox.state = .off
-        serverLLMBaseURLField.stringValue = ""
-        serverLLMModelField.stringValue = ""
-        serverLLMAPIKeyField.stringValue = ""
-        serverLLMAPIKeyField.placeholderString = "请刷新读取默认服务端配置"
-        serverLLMSyncStatusLabel.stringValue = ""
-        serverLLMSyncStatusLabel.toolTip = nil
         clientLLMBaseURLField.stringValue = ASRConfig.defaultClientLLMBaseURL
         clientLLMModelField.stringValue = ASRConfig.defaultClientLLMModel
         clientLLMSystemPromptTextView.string = ASRConfig.defaultClientLLMSystemPrompt
@@ -2251,6 +2456,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         openAIURLField.stringValue = ASRConfig.defaultOpenAIEndpointURL
         openAIModelField.stringValue = ASRConfig.defaultOpenAIModel
 
+        operatingModeSegment.selectedSegment = (defaults.operatingMode == .asr) ? 0 : 1
         livePreviewCheckbox.state = defaults.livePreviewEnabled ? .on : .off
         soundFeedbackCheckbox.state = defaults.soundFeedbackEnabled ? .on : .off
         rawF5PassThroughCheckbox.state = defaults.isRawF5PassThrough ? .on : .off
@@ -2283,7 +2489,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         healthStatusLabel.toolTip = hint
         healthStatusLabel.textColor = .secondaryLabelColor
         llmLiveStatusLabel.textColor = .secondaryLabelColor
-        llmLiveStatusLabel.stringValue = "已恢复默认地址，可点击「刷新服务端配置」检测"
+        llmLiveStatusLabel.stringValue = "已恢复默认地址，可点击「刷新状态」检测"
         updateSectionState()
     }
 
@@ -2292,6 +2498,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     @objc private func saveClicked() {
+        let operatingMode: OperatingMode = (operatingModeSegment.selectedSegment == 0) ? .asr : .wechatRelay
         let backendType: ASRBackendType = (backendSegment.selectedSegment == 0) ? .asrHub : .openAICompat
         let hubURL = asrHubURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let openaiURL = openAIURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2302,20 +2509,37 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             : .asrHubServer
         let clientLLMURL = clientLLMBaseURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1. 校验 Tab 1: 语音识别地址
+        // 1. 校验 Tab 1: 语音识别地址（微信中继模式无需后端；仅切入听写模式或显式修改 ASR 配置时校验）
         let activeASRURL = (backendType == .asrHub) ? hubURL : openaiURL
-        guard let parsed = URL(string: activeASRURL),
-              let scheme = parsed.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"),
-              parsed.host != nil else {
-            selectTab(.asr)
-            setErrorMessage("请输入有效的 http:// 或 https:// ASR 服务地址")
-            window?.makeFirstResponder(backendType == .asrHub ? asrHubURLField : openAIURLField)
-            return
+        let didModifyASRConfig: Bool
+        if let loaded = loadedSnapshot {
+            let loadedActiveURL = (backendType == .asrHub)
+                ? loaded.asrHubBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                : loaded.openAIEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            didModifyASRConfig = (loaded.backendType != backendType) || (activeASRURL != loadedActiveURL)
+        } else {
+            didModifyASRConfig = false
+        }
+        if operatingMode == .asr || didModifyASRConfig {
+            guard let parsed = URL(string: activeASRURL),
+                  let scheme = parsed.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  parsed.host != nil else {
+                selectTab(.asr)
+                setErrorMessage("请输入有效的 http:// 或 https:// ASR 服务地址")
+                window?.makeFirstResponder(backendType == .asrHub ? asrHubURLField : openAIURLField)
+                return
+            }
         }
 
-        // 2. 校验 Tab 2: 客户端直连 LLM 地址
-        if polishEnabled && llmSource == .clientDirect {
+        // 2. 校验 Tab 2: 客户端直连 LLM 地址（微信中继模式未改动客户端 LLM 地址时不阻塞切换）
+        let didModifyClientLLMURL: Bool
+        if let loaded = loadedSnapshot {
+            didModifyClientLLMURL = clientLLMURL != loaded.clientLLMBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            didModifyClientLLMURL = false
+        }
+        if polishEnabled && llmSource == .clientDirect && (operatingMode == .asr || didModifyClientLLMURL) {
             let resolvedClientURL = clientLLMURL.isEmpty ? ASRConfig.defaultClientLLMBaseURL : clientLLMURL
             guard ASRClient.buildChatCompletionsURL(from: resolvedClientURL) != nil else {
                 selectTab(.llm)
@@ -2396,7 +2620,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
                 alert.addButton(withTitle: "仍用当前表单覆盖")
                 if alert.runModal() == .alertFirstButtonReturn {
                     loadFromConfig()
-                    refreshASRHubStatusAndLLMConfig(forceOverwriteFields: true)
+                    refreshASRHubStatusAndLLMConfig()
                     return
                 }
             }
@@ -2414,15 +2638,9 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
         KeyInterceptor.shared.syncFromConfig()
         let savedSnapshot = ASRConfig.shared.snapshot()
-        applyLocalConfigToForm(savedSnapshot, clearServerLLMAPIKey: false)
+        applyLocalConfigToForm(savedSnapshot)
         setErrorMessage(nil)
         onSaved?()
-
-        if backendType == .asrHub && llmSource == .asrHubServer && hasPendingServerLLMModifications() {
-            syncServerLLMToHub(closeWindowOnSuccess: true)
-            return
-        }
-
         window?.close()
     }
 }

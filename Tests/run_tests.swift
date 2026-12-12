@@ -1428,15 +1428,30 @@ private func testXiaomiRemoteHIDPolicyAndIsolation() {
         )
 
         // 权限门控策略：仅 kIOHIDAccessTypeGranted 允许开启 IOHIDManager，.unknown/.denied 严格禁止；匹配回调非成功时降级
+        try expectEqual(XiaomiRemoteHIDPolicy.inputMonitoringStatus(from: kIOHIDAccessTypeGranted), .granted)
+        try expectEqual(XiaomiRemoteHIDPolicy.inputMonitoringStatus(from: kIOHIDAccessTypeUnknown), .notDetermined)
+        try expectEqual(XiaomiRemoteHIDPolicy.inputMonitoringStatus(from: kIOHIDAccessTypeDenied), .denied)
+        try expectEqual(XiaomiRemoteHIDPolicy.permissionActionKind(for: .granted), .none)
+        try expectEqual(XiaomiRemoteHIDPolicy.permissionActionKind(for: .notDetermined), .requestSystemPrompt)
+        try expectEqual(XiaomiRemoteHIDPolicy.permissionActionKind(for: .denied), .openSystemSettings)
         try expectEqual(XiaomiRemoteHIDPolicy.canEnableInputMonitoring(access: kIOHIDAccessTypeGranted), true)
         try expectEqual(XiaomiRemoteHIDPolicy.canEnableInputMonitoring(access: kIOHIDAccessTypeUnknown), false)
         try expectEqual(XiaomiRemoteHIDPolicy.canEnableInputMonitoring(access: kIOHIDAccessTypeDenied), false)
         try expectEqual(XiaomiRemoteHIDPolicy.shouldFallbackOnDeviceMatch(result: kIOReturnSuccess), false)
         try expectEqual(XiaomiRemoteHIDPolicy.shouldFallbackOnDeviceMatch(result: kIOReturnNotPermitted), true)
 
-        // 纯策略：inputMonitoringAvailable == false 时仅屏蔽 Voice + Power，绝不屏蔽 Back/Home/TV/Menu
+        // 纯策略：inputMonitoringAvailable == false 时仅屏蔽 Voice + Power，绝不屏蔽 Back/Home/TV/Menu；== true 时屏蔽全部已配置 5 键
         let deniedDesired = XiaomiRemoteHIDPolicy.desiredNeutralizedUsages(for: fullCfg, inputMonitoringAvailable: false)
         try expectEqual(deniedDesired, [XiaomiRemoteHIDPolicy.voiceUsage, XiaomiRemoteHIDPolicy.powerUsage])
+        let grantedDesired = XiaomiRemoteHIDPolicy.desiredNeutralizedUsages(for: fullCfg, inputMonitoringAvailable: true)
+        try expect(grantedDesired.contains(XiaomiRemoteHIDPolicy.voiceUsage))
+        try expect(grantedDesired.contains(XiaomiRemoteHIDPolicy.powerUsage))
+        try expect(grantedDesired.contains(0x7000000F1))
+        try expect(grantedDesired.contains(0xC00000224))
+        try expect(grantedDesired.contains(0x70000004A))
+        try expect(grantedDesired.contains(0xC00000223))
+        try expect(grantedDesired.contains(0x700000035))
+        try expect(grantedDesired.contains(0x700000065))
 
         // 端到端状态迁移：true -> false 还原 Back/Home/TV/Menu（含原自定义规则），false -> true 重新接管
         let xiaomiRemoteID: UInt64 = 0x5002
@@ -1685,6 +1700,149 @@ private func testDirectBLEAudioBufferAndPolicy() {
         try expectEqual(stopCalls.count, 1)
         try expectEqual(stopCalls[0].0, "xiaomi-remote")
         try expectEqual(stopCalls[0].1, "rejected_disabled_or_mode")
+    }
+
+    runTest("XiaomiBLEBatteryParser 电池 GATT 字节解析与徽章格式化边界校验") {
+        // parseBatteryLevel: 0...100 有效，空数据或 >100 返回 nil
+        try expectEqual(XiaomiBLEBatteryParser.parseBatteryLevel(Data()), nil)
+        try expectEqual(XiaomiBLEBatteryParser.parseBatteryLevel(Data([0])), 0)
+        try expectEqual(XiaomiBLEBatteryParser.parseBatteryLevel(Data([85])), 85)
+        try expectEqual(XiaomiBLEBatteryParser.parseBatteryLevel(Data([100])), 100)
+        try expectEqual(XiaomiBLEBatteryParser.parseBatteryLevel(Data([72, 0xFF])), 72)
+        try expectEqual(XiaomiBLEBatteryParser.parseBatteryLevel(Data([101])), nil)
+        try expectEqual(XiaomiBLEBatteryParser.parseBatteryLevel(Data([255])), nil)
+
+        // formatBatteryBadge: 0...100 返回 "电量 X%"，nil 或越界返回 nil
+        try expectEqual(XiaomiBLEBatteryParser.formatBatteryBadge(nil), nil)
+        try expectEqual(XiaomiBLEBatteryParser.formatBatteryBadge(-1), nil)
+        try expectEqual(XiaomiBLEBatteryParser.formatBatteryBadge(101), nil)
+        try expectEqual(XiaomiBLEBatteryParser.formatBatteryBadge(0), "电量 0%")
+        try expectEqual(XiaomiBLEBatteryParser.formatBatteryBadge(20), "电量 20%")
+        try expectEqual(XiaomiBLEBatteryParser.formatBatteryBadge(100), "电量 100%")
+    }
+
+    runTest("XiaomiBLEBatteryParser IORegistry 回退电量归属校验（防双遥控器串显）") {
+        // 1) 单台遥控器多个 IORegistry 节点合并：仅 1 台物理遥控器且 connectedATVVCount == 1 时可安全回退
+        let coalescedSingle = [
+            XiaomiIORegistryBatteryCandidate(deviceKey: "addr:aa:bb", physicalUniqueID: nil, productName: "小米蓝牙语音遥控器", batteryPercent: nil),
+            XiaomiIORegistryBatteryCandidate(deviceKey: "ADDR:AA:BB", physicalUniqueID: nil, productName: nil, batteryPercent: 82)
+        ]
+        try expectEqual(
+            XiaomiBLEBatteryParser.resolveIORegistryBatteryPercent(
+                candidates: coalescedSingle,
+                peripheralIdentifier: "11111111-1111-1111-1111-111111111111",
+                peripheralName: "小米蓝牙语音遥控器",
+                connectedATVVCount: 1
+            ),
+            82
+        )
+
+        // 2) 两台遥控器精确按 physicalUniqueID 绑定（区分大小写无关），且当前遥控器电量为 nil 时绝不回退到另一台
+        let twoByUUID = [
+            XiaomiIORegistryBatteryCandidate(
+                deviceKey: "dev-a",
+                physicalUniqueID: "AAAAAAAA-0000-0000-0000-000000000001",
+                productName: "小米蓝牙语音遥控器",
+                batteryPercent: nil
+            ),
+            XiaomiIORegistryBatteryCandidate(
+                deviceKey: "dev-b",
+                physicalUniqueID: "BBBBBBBB-0000-0000-0000-000000000002",
+                productName: "小米蓝牙语音遥控器",
+                batteryPercent: 64
+            )
+        ]
+        try expectEqual(
+            XiaomiBLEBatteryParser.resolveIORegistryBatteryPercent(
+                candidates: twoByUUID,
+                peripheralIdentifier: "aaaaaaaa-0000-0000-0000-000000000001",
+                peripheralName: "小米蓝牙语音遥控器",
+                connectedATVVCount: 2
+            ),
+            nil
+        )
+        try expectEqual(
+            XiaomiBLEBatteryParser.resolveIORegistryBatteryPercent(
+                candidates: twoByUUID,
+                peripheralIdentifier: "bbbbbbbb-0000-0000-0000-000000000002",
+                peripheralName: "小米蓝牙语音遥控器",
+                connectedATVVCount: 2
+            ),
+            64
+        )
+
+        // 3) 两台同名遥控器无 UUID 匹配时归属歧义，必须返回 nil
+        let ambiguousTwo = [
+            XiaomiIORegistryBatteryCandidate(deviceKey: "dev-1", physicalUniqueID: nil, productName: "小米蓝牙语音遥控器", batteryPercent: 90),
+            XiaomiIORegistryBatteryCandidate(deviceKey: "dev-2", physicalUniqueID: nil, productName: "小米蓝牙语音遥控器", batteryPercent: 30)
+        ]
+        try expectEqual(
+            XiaomiBLEBatteryParser.resolveIORegistryBatteryPercent(
+                candidates: ambiguousTwo,
+                peripheralIdentifier: "CCCCCCCC-0000-0000-0000-000000000003",
+                peripheralName: "小米蓝牙语音遥控器",
+                connectedATVVCount: 2
+            ),
+            nil
+        )
+
+        // 4) 两台遥控器产品名互异且全部已知时允许唯一名称匹配；若任一缺失产品名则返回 nil
+        let distinctNames = [
+            XiaomiIORegistryBatteryCandidate(deviceKey: "dev-1", physicalUniqueID: nil, productName: "LivingRoom RC", batteryPercent: 77),
+            XiaomiIORegistryBatteryCandidate(deviceKey: "dev-2", physicalUniqueID: nil, productName: "Office RC", batteryPercent: 41)
+        ]
+        try expectEqual(
+            XiaomiBLEBatteryParser.resolveIORegistryBatteryPercent(
+                candidates: distinctNames,
+                peripheralIdentifier: nil,
+                peripheralName: "office rc",
+                connectedATVVCount: 2
+            ),
+            41
+        )
+        let missingOneName = [
+            XiaomiIORegistryBatteryCandidate(deviceKey: "dev-1", physicalUniqueID: nil, productName: nil, batteryPercent: 77),
+            XiaomiIORegistryBatteryCandidate(deviceKey: "dev-2", physicalUniqueID: nil, productName: "Office RC", batteryPercent: 41)
+        ]
+        try expectEqual(
+            XiaomiBLEBatteryParser.resolveIORegistryBatteryPercent(
+                candidates: missingOneName,
+                peripheralIdentifier: nil,
+                peripheralName: "Office RC",
+                connectedATVVCount: 2
+            ),
+            nil
+        )
+
+        // 5) 仅查到 1 台 HID 但系统已连 2 台 ATVV 遥控器时，无法确认唯一归属，必须返回 nil
+        try expectEqual(
+            XiaomiBLEBatteryParser.resolveIORegistryBatteryPercent(
+                candidates: coalescedSingle,
+                peripheralIdentifier: "DDDDDDDD-0000-0000-0000-000000000004",
+                peripheralName: "小米蓝牙语音遥控器",
+                connectedATVVCount: 2
+            ),
+            nil
+        )
+
+        // 6) 单台 HID 携带明确不同的合法 UUID 时，即使 connectedATVVCount == 1 也必须拒绝，防止误显另一台遥控器电量
+        let mismatchedUUIDSingle = [
+            XiaomiIORegistryBatteryCandidate(
+                deviceKey: "phys:eeeeeeee-0000-0000-0000-000000000005",
+                physicalUniqueID: "EEEEEEEE-0000-0000-0000-000000000005",
+                productName: "小米蓝牙语音遥控器",
+                batteryPercent: 95
+            )
+        ]
+        try expectEqual(
+            XiaomiBLEBatteryParser.resolveIORegistryBatteryPercent(
+                candidates: mismatchedUUIDSingle,
+                peripheralIdentifier: "FFFFFFFF-0000-0000-0000-000000000006",
+                peripheralName: "小米蓝牙语音遥控器",
+                connectedATVVCount: 1
+            ),
+            nil
+        )
     }
 }
 

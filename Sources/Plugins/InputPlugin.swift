@@ -34,11 +34,16 @@ protocol F5RelayInputPlugin: AnyObject {
     func syncConfig(_ snapshot: ASRConfigSnapshot, masterEnabled: Bool)
     func handleSystemWake()
     func handleHealthTick()
+    func handlePermissionRefresh()
     func handleReconnectRequest()
     func stopActiveStream(reason: String)
     func shouldClaimHIDDevice(vendorID: UInt32, productID: UInt32) -> Bool
     func statusMenuItems() -> [NSMenuItem]
     func shutdown()
+}
+
+extension F5RelayInputPlugin {
+    func handlePermissionRefresh() {}
 }
 
 // MARK: - Plugin Registry
