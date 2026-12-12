@@ -118,6 +118,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         KeyInterceptor.shared.onASRCancelKeyDown = {
             DictationController.shared.handleCancelKeyDown()
         }
+        KeyInterceptor.shared.onRemoteTriggerKeyDown = { uptime in
+            DictationController.shared.handleRemoteTriggerKeyDown(at: uptime)
+        }
+        KeyInterceptor.shared.onRemoteTriggerKeyUp = { uptime in
+            DictationController.shared.handleRemoteTriggerKeyUp(at: uptime)
+        }
 
         DictationController.shared.onStateChanged = { [weak self] state in
             self?.updateStatusBarIcon(for: state)
@@ -610,10 +616,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let f5Desc = isPassThrough ? "原始 F5: 穿透" : "原始 F5: 拦截"
         if cfg.operatingMode == .asr {
             let polishSuffix = cfg.llmPolishEnabled ? "+润色" : ""
+            let remoteSuffix = cfg.remoteTriggerEnabled ? " · 远程麦" : ""
             let backendDesc = (cfg.backendType == .asrHub)
                 ? "asr-hub/\(cfg.asrHubProvider.rawValue)\(polishSuffix)"
                 : "OpenAI/\(cfg.hudProviderLabel)\(polishSuffix)"
-            modeDetailMenuItem.title = "闪电说听写 · \(backendDesc) · \(f5Desc)"
+            modeDetailMenuItem.title = "闪电说听写 · \(backendDesc)\(remoteSuffix) · \(f5Desc)"
         } else {
             modeDetailMenuItem.title = "微信中继 (Fn+Space) · \(f5Desc)"
         }
@@ -668,12 +675,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func selectASRMode() {
         ASRConfig.shared.operatingMode = .asr
+        KeyInterceptor.shared.syncFromConfig()
         handleModeTransitionIfNeeded()
         updateStatusMenuUI()
     }
 
     @objc private func selectWeChatRelayMode() {
         ASRConfig.shared.operatingMode = .wechatRelay
+        KeyInterceptor.shared.syncFromConfig()
         handleModeTransitionIfNeeded()
         updateStatusMenuUI()
     }
@@ -695,6 +704,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if configWindowController == nil {
             configWindowController = ConfigWindowController(
                 onSaved: { [weak self] in
+                    KeyInterceptor.shared.syncFromConfig()
                     self?.updateStatusMenuUI()
                     self?.refreshOnlineServiceStatus()
                 },

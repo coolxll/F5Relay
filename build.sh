@@ -28,6 +28,7 @@ swiftc -O \
     -framework Carbon \
     -framework AVFoundation \
     -framework AudioToolbox \
+    -framework CoreAudio \
     -framework QuartzCore \
     -framework IOKit \
     build/ObjCBridge.o \

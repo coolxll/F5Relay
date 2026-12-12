@@ -1,9 +1,11 @@
 import Foundation
 import AVFoundation
+import CoreAudio
 import QuartzCore
 
-enum AudioRecorderError: LocalizedError {
+enum AudioRecorderError: LocalizedError, Equatable {
     case noInputDevice
+    case targetInputDeviceUnavailable(String)
     case converterInitializationFailed
     case engineStartFailed(String)
 
@@ -11,6 +13,8 @@ enum AudioRecorderError: LocalizedError {
         switch self {
         case .noInputDevice:
             return "未检测到可用麦克风设备"
+        case .targetInputDeviceUnavailable(let identifier):
+            return "未找到指定的远程麦克风设备: \(identifier)（请确认虚拟麦已启用，未回退至本机麦）"
         case .converterInitializationFailed:
             return "音频格式转换器初始化失败"
         case .engineStartFailed(let detail):
@@ -35,6 +39,8 @@ final class AudioRecorder {
     private static let minUsablePCMBytesForPreservation: Int = 3_200
     // 实时流式推送分片阈值：100ms @ 16kHz 16-bit mono PCM (3200 bytes)
     private static let streamChunkBytes: Int = 3_200
+    // 显式绑定 AU 输入设备后吸收单次自触发 AVAudioEngineConfigurationChange 的有效时间窗
+    private static let selfBindConfigChangeWindowSec: CFTimeInterval = 0.8
 
     private let engineQueue = DispatchQueue(label: "com.lynn.F5Relay.audioEngineQueue", qos: .userInitiated)
     private let bufferLock = NSLock()
@@ -48,11 +54,23 @@ final class AudioRecorder {
     private var activeOnError: ((Error) -> Void)?
     private var activeOnWarning: ((String) -> Void)?
     private var activeOnPCMChunk: ((Data) -> Void)?
+    private var activeInputSelection: AudioInputSelection = .systemDefault(avoidingIdentifiers: [])
+    // 仅在 engineQueue 访问：用于识别并吸收显式设置 kAudioOutputUnitProperty_CurrentDevice 引发的首次自触发通知
+    private var lastExplicitBoundDeviceID: AudioDeviceID?
+    private var lastExplicitBindTimestamp: CFTimeInterval = 0
+    private var suppressSelfBindConfigChangeCount: Int = 0
+    // 仅在 engineQueue 访问：严格模式会话期间监听系统音频设备列表变化，监测目标远程麦移除并立即中止
+    private var deviceListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var activeStrictTargetDeviceID: AudioDeviceID?
+    private var activeStrictTargetIdentifier: String?
 
     deinit {
         pendingRouteRecoveryWorkItem?.cancel()
         if let observer = configChangeObserver {
             NotificationCenter.default.removeObserver(observer)
+        }
+        if let listener = deviceListListenerBlock {
+            AudioDeviceManager.removeDeviceListChangeListener(listener, on: engineQueue)
         }
     }
 
@@ -117,6 +135,7 @@ final class AudioRecorder {
 
     func startRecording(
         sessionID: UUID,
+        preferredInputDevice: AudioInputSelection = .systemDefault(avoidingIdentifiers: []),
         onLevel: @escaping (Float) -> Void,
         onError: @escaping (Error) -> Void,
         onWarning: ((String) -> Void)? = nil,
@@ -141,6 +160,7 @@ final class AudioRecorder {
 
             guard self.isSessionCurrent(sessionID) else { return }
 
+            self.activeInputSelection = preferredInputDevice
             self.activeOnLevel = onLevel
             self.activeOnError = onError
             self.activeOnWarning = onWarning
@@ -156,9 +176,9 @@ final class AudioRecorder {
                 onLevel: onLevel,
                 onPCMChunk: onPCMChunk
             ) {
-            case .success(let hardwareFormat):
+            case .success(let started):
                 KeyInterceptor.shared.log(
-                    "[AudioRecorder] 录音引擎已启动: hw=\(Int(hardwareFormat.sampleRate))Hz/\(hardwareFormat.channelCount)ch -> 16000Hz/1ch PCM16"
+                    "[AudioRecorder] 录音引擎已启动: device=\(started.deviceDescription), hw=\(Int(started.format.sampleRate))Hz/\(started.format.channelCount)ch -> 16000Hz/1ch PCM16"
                 )
             case .failure(let error):
                 let stillCurrent = self.isSessionCurrent(sessionID)
@@ -195,9 +215,126 @@ final class AudioRecorder {
                       self.isSessionCurrent(sessionID) else {
                     return
                 }
+                if self.shouldAbsorbSelfTriggeredConfigChangeOnQueue(for: currentEngine) {
+                    return
+                }
+                if self.abortStrictSessionIfTargetMissingOnQueue(sessionID: sessionID, reason: "AVAudioEngineConfigurationChange") {
+                    return
+                }
                 self.scheduleRouteRecoveryOnQueue(sessionID: sessionID, attemptIndex: 0)
             }
         }
+    }
+
+    private func installStrictDeviceRemovalListenerOnQueue(
+        for deviceID: AudioDeviceID,
+        identifier: String,
+        sessionID: UUID
+    ) {
+        removeStrictDeviceRemovalListenerOnQueue()
+        activeStrictTargetDeviceID = deviceID
+        activeStrictTargetIdentifier = identifier
+        deviceListListenerBlock = AudioDeviceManager.addDeviceListChangeListener(on: engineQueue) { [weak self] in
+            guard let self = self,
+                  self.isSessionCurrent(sessionID),
+                  let expectedID = self.activeStrictTargetDeviceID,
+                  expectedID == deviceID else {
+                return
+            }
+            _ = self.abortStrictSessionIfTargetMissingOnQueue(
+                sessionID: sessionID,
+                reason: "kAudioHardwarePropertyDevices"
+            )
+        }
+    }
+
+    private func removeStrictDeviceRemovalListenerOnQueue() {
+        if let listener = deviceListListenerBlock {
+            AudioDeviceManager.removeDeviceListChangeListener(listener, on: engineQueue)
+            deviceListListenerBlock = nil
+        }
+        activeStrictTargetDeviceID = nil
+        activeStrictTargetIdentifier = nil
+    }
+
+    /// 严格模式专用：若目标远程麦克风已从系统音频设备列表消失，立即中止会话并报错（不重试、不保留旧音频、不回退本机麦）。
+    private func abortStrictSessionIfTargetMissingOnQueue(sessionID: UUID, reason: String) -> Bool {
+        guard case .strictDevice(let rawIdentifier, _) = activeInputSelection else {
+            return false
+        }
+        let availableDevices = AudioDeviceManager.listInputDevices()
+        if let expectedID = activeStrictTargetDeviceID {
+            if availableDevices.contains(where: { $0.id == expectedID }) {
+                return false
+            }
+            let missingLabel = activeStrictTargetIdentifier ?? rawIdentifier
+            KeyInterceptor.shared.log(
+                "[AudioRecorder] 严格模式检测到远程麦克风断开 (\(reason)): deviceID=\(expectedID), target=\(missingLabel)，立即中止录音（不重试、不保留旧音频）"
+            )
+            abortStrictDeviceSessionOnQueue(
+                sessionID: sessionID,
+                error: AudioRecorderError.targetInputDeviceUnavailable(missingLabel)
+            )
+            return true
+        }
+        if case .failure(let err) = AudioDeviceManager.resolveDevice(for: activeInputSelection, in: availableDevices) {
+            KeyInterceptor.shared.log(
+                "[AudioRecorder] 严格模式检测到远程麦克风不可用 (\(reason)): \(err.localizedDescription)，立即中止录音"
+            )
+            abortStrictDeviceSessionOnQueue(sessionID: sessionID, error: err)
+            return true
+        }
+        return false
+    }
+
+    private func abortStrictDeviceSessionOnQueue(sessionID: UUID, error: Error) {
+        let onError = activeOnError
+        teardownEngineOnQueue()
+        if let onError = onError {
+            finishWithError(sessionID: sessionID, error: error, onError: onError)
+        } else {
+            bufferLock.lock()
+            if activeSessionID == sessionID {
+                activeSessionID = nil
+                isAcceptingAudio = false
+                pcmBuffer.removeAll(keepingCapacity: false)
+                pendingStreamBuffer.removeAll(keepingCapacity: false)
+            }
+            bufferLock.unlock()
+        }
+    }
+
+    private func shouldAbsorbSelfTriggeredConfigChangeOnQueue(for currentEngine: AVAudioEngine) -> Bool {
+        guard suppressSelfBindConfigChangeCount > 0,
+              let expectedID = lastExplicitBoundDeviceID else {
+            return false
+        }
+
+        let elapsed = CACurrentMediaTime() - lastExplicitBindTimestamp
+        guard elapsed >= 0,
+              elapsed < Self.selfBindConfigChangeWindowSec,
+              currentEngine.isRunning else {
+            suppressSelfBindConfigChangeCount = 0
+            return false
+        }
+
+        var actualBoundID = AudioDeviceID(kAudioObjectUnknown)
+        let readOK = F5RelayTryObjC({
+            actualBoundID = AudioDeviceManager.currentBoundInputDeviceID(for: currentEngine)
+        }, nil)
+
+        guard readOK,
+              actualBoundID == expectedID,
+              AudioDeviceManager.listInputDevices().contains(where: { $0.id == expectedID }) else {
+            suppressSelfBindConfigChangeCount = 0
+            return false
+        }
+
+        suppressSelfBindConfigChangeCount -= 1
+        KeyInterceptor.shared.log(
+            "[AudioRecorder] 吸收显式绑定设备引发的自触发 AVAudioEngineConfigurationChange: deviceID=\(expectedID) (引擎持续运行中)"
+        )
+        return true
     }
 
     private func scheduleRouteRecoveryOnQueue(sessionID: UUID, attemptIndex: Int) {
@@ -248,12 +385,27 @@ final class AudioRecorder {
             onLevel: onLevel,
             onPCMChunk: onPCMChunk
         ) {
-        case .success(let hardwareFormat):
+        case .success(let started):
             KeyInterceptor.shared.log(
-                "[AudioRecorder] 音频路由变更后第 \(attemptIndex + 1) 次重建成功（已保留既有 PCM）: hw=\(Int(hardwareFormat.sampleRate))Hz/\(hardwareFormat.channelCount)ch -> 16000Hz/1ch PCM16"
+                "[AudioRecorder] 音频路由变更后第 \(attemptIndex + 1) 次重建成功（已保留既有 PCM）: device=\(started.deviceDescription), hw=\(Int(started.format.sampleRate))Hz/\(started.format.channelCount)ch -> 16000Hz/1ch PCM16"
             )
         case .failure(let error):
             teardownEngineInstanceOnlyOnQueue()
+
+            let isStrictSession: Bool
+            if case .strictDevice = activeInputSelection {
+                isStrictSession = true
+            } else {
+                isStrictSession = false
+            }
+
+            if isStrictSession, case AudioRecorderError.targetInputDeviceUnavailable = error {
+                KeyInterceptor.shared.log(
+                    "[AudioRecorder] 严格模式路由重建失败且目标远程麦克风不可用 (\(error.localizedDescription))，立即中止录音（不重试、不保留旧音频）"
+                )
+                abortStrictDeviceSessionOnQueue(sessionID: sessionID, error: error)
+                return
+            }
 
             let nextAttempt = attemptIndex + 1
             if nextAttempt < Self.routeRecoveryDelaysSec.count {
@@ -264,7 +416,7 @@ final class AudioRecorder {
                 return
             }
 
-            // 全部 3 次重试均失败：若此前已采集到有效音频，保留 pcmBuffer 与会话等待结束转写，绝不丢失用户语音！
+            // 全部 3 次重试均失败：严格远程麦模式绝不静默保留旧音频或伪装成功；普通模式若已采集有效音频则保留等待转写
             bufferLock.lock()
             let capturedBytes = (activeSessionID == sessionID) ? pcmBuffer.count : 0
             let trailingChunk = (activeSessionID == sessionID && !pendingStreamBuffer.isEmpty) ? pendingStreamBuffer : nil
@@ -273,7 +425,7 @@ final class AudioRecorder {
             }
             bufferLock.unlock()
 
-            if capturedBytes >= Self.minUsablePCMBytesForPreservation {
+            if !isStrictSession && capturedBytes >= Self.minUsablePCMBytesForPreservation {
                 if let trailing = trailingChunk, !trailing.isEmpty {
                     onPCMChunk?(trailing)
                 }
@@ -298,13 +450,83 @@ final class AudioRecorder {
         sessionID: UUID,
         onLevel: @escaping (Float) -> Void,
         onPCMChunk: ((Data) -> Void)?
-    ) -> Result<AVAudioFormat, Error> {
+    ) -> Result<(format: AVAudioFormat, deviceDescription: String), Error> {
         guard isSessionCurrent(sessionID) else {
             return .failure(AudioRecorderError.engineStartFailed("录音会话已取消"))
         }
 
+        let selection = activeInputSelection
+        let availableDevices = AudioDeviceManager.listInputDevices()
+        let explicitDevice: AudioInputDeviceInfo?
+        switch AudioDeviceManager.resolveDevice(for: selection, in: availableDevices) {
+        case .success(let device):
+            explicitDevice = device
+        case .failure(let error):
+            return .failure(error)
+        }
+
+        lastExplicitBoundDeviceID = nil
+        lastExplicitBindTimestamp = 0
+        suppressSelfBindConfigChangeCount = 0
+
+        let boundDeviceDescription: String
+        var didBindExplicitDevice = false
+        if let targetDevice = explicitDevice {
+            var bindStatus: OSStatus = noErr
+            var bindObjCError: NSError?
+            let bindCallOK = F5RelayTryObjC({
+                bindStatus = AudioDeviceManager.bindInputDevice(targetDevice.id, to: targetEngine)
+            }, &bindObjCError)
+
+            if !bindCallOK || bindStatus != noErr {
+                let errDetail = bindObjCError?.localizedDescription ?? "OSStatus=\(bindStatus)"
+                if case .strictDevice = selection {
+                    KeyInterceptor.shared.log(
+                        "[AudioRecorder] 严格绑定指定输入设备失败（未回退至本机麦）: name=\(targetDevice.name), uid=\(targetDevice.uid), detail=\(errDetail)"
+                    )
+                    return .failure(AudioRecorderError.targetInputDeviceUnavailable(targetDevice.name))
+                } else {
+                    KeyInterceptor.shared.log(
+                        "[AudioRecorder] 避让绑定输入设备失败，回退系统默认输入: name=\(targetDevice.name), uid=\(targetDevice.uid), detail=\(errDetail)"
+                    )
+                    if let defaultDev = availableDevices.first(where: { $0.isDefaultInput }) {
+                        boundDeviceDescription = "系统默认(\(defaultDev.name) [uid=\(defaultDev.uid)])"
+                    } else {
+                        boundDeviceDescription = "系统默认"
+                    }
+                }
+            } else {
+                didBindExplicitDevice = true
+                lastExplicitBoundDeviceID = targetDevice.id
+                lastExplicitBindTimestamp = CACurrentMediaTime()
+                suppressSelfBindConfigChangeCount = 1
+                boundDeviceDescription = "\(targetDevice.name) [uid=\(targetDevice.uid)]"
+                if case .strictDevice = selection {
+                    installStrictDeviceRemovalListenerOnQueue(
+                        for: targetDevice.id,
+                        identifier: targetDevice.name,
+                        sessionID: sessionID
+                    )
+                }
+            }
+        } else if let defaultDev = availableDevices.first(where: { $0.isDefaultInput }) {
+            boundDeviceDescription = "系统默认(\(defaultDev.name) [uid=\(defaultDev.uid)])"
+        } else {
+            boundDeviceDescription = "系统默认"
+        }
+
         let inputNode = targetEngine.inputNode
-        let hardwareFormat = inputNode.outputFormat(forBus: 0)
+        let hardwareFormat: AVAudioFormat
+        if didBindExplicitDevice {
+            let boundInputFormat = inputNode.inputFormat(forBus: 0)
+            if boundInputFormat.sampleRate > 0, boundInputFormat.channelCount > 0 {
+                hardwareFormat = boundInputFormat
+            } else {
+                hardwareFormat = inputNode.outputFormat(forBus: 0)
+            }
+        } else {
+            hardwareFormat = inputNode.outputFormat(forBus: 0)
+        }
 
         guard hardwareFormat.sampleRate > 0, hardwareFormat.channelCount > 0 else {
             return .failure(AudioRecorderError.noInputDevice)
@@ -350,7 +572,10 @@ final class AudioRecorder {
 
         do {
             try targetEngine.start()
-            return .success(hardwareFormat)
+            if didBindExplicitDevice {
+                lastExplicitBindTimestamp = CACurrentMediaTime()
+            }
+            return .success((format: hardwareFormat, deviceDescription: boundDeviceDescription))
         } catch {
             return .failure(AudioRecorderError.engineStartFailed(error.localizedDescription))
         }
@@ -439,14 +664,19 @@ final class AudioRecorder {
         engine = nil
         converter = nil
         monoIntermediateFormat = nil
+        lastExplicitBoundDeviceID = nil
+        lastExplicitBindTimestamp = 0
+        suppressSelfBindConfigChangeCount = 0
     }
 
     private func teardownEngineOnQueue() {
+        removeStrictDeviceRemovalListenerOnQueue()
         teardownEngineInstanceOnlyOnQueue()
         activeOnLevel = nil
         activeOnError = nil
         activeOnWarning = nil
         activeOnPCMChunk = nil
+        activeInputSelection = .systemDefault(avoidingIdentifiers: [])
     }
 
     private func finishWithError(sessionID: UUID, error: Error, onError: @escaping (Error) -> Void) {

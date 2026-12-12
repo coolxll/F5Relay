@@ -1,5 +1,7 @@
 import Foundation
 import Darwin
+import CoreGraphics
+import IOKit.hidsystem
 
 enum OperatingMode: String, CaseIterable {
     case asr = "asr"
@@ -84,6 +86,125 @@ enum LLMPolishSource: String, CaseIterable {
     }
 }
 
+enum RemoteTriggerKey: String, Codable, CaseIterable {
+    case rightOption = "rightOption"
+    case leftOption = "leftOption"
+    case rightCommand = "rightCommand"
+    case leftCommand = "leftCommand"
+    case f13 = "f13"
+    case f14 = "f14"
+    case f15 = "f15"
+    case f16 = "f16"
+    case f17 = "f17"
+    case f18 = "f18"
+    case f19 = "f19"
+    case f20 = "f20"
+
+    var keyCode: Int64 {
+        switch self {
+        case .rightOption:
+            return 61
+        case .leftOption:
+            return 58
+        case .rightCommand:
+            return 54
+        case .leftCommand:
+            return 55
+        case .f13:
+            return 105
+        case .f14:
+            return 107
+        case .f15:
+            return 113
+        case .f16:
+            return 106
+        case .f17:
+            return 64
+        case .f18:
+            return 79
+        case .f19:
+            return 80
+        case .f20:
+            return 90
+        }
+    }
+
+    var isModifier: Bool {
+        switch self {
+        case .rightOption, .leftOption, .rightCommand, .leftCommand:
+            return true
+        case .f13, .f14, .f15, .f16, .f17, .f18, .f19, .f20:
+            return false
+        }
+    }
+
+    var modifierFlag: CGEventFlags {
+        switch self {
+        case .rightOption, .leftOption:
+            return .maskAlternate
+        case .rightCommand, .leftCommand:
+            return .maskCommand
+        case .f13, .f14, .f15, .f16, .f17, .f18, .f19, .f20:
+            return []
+        }
+    }
+
+    var deviceSideMask: UInt64 {
+        switch self {
+        case .rightOption:
+            return UInt64(NX_DEVICERALTKEYMASK)
+        case .leftOption:
+            return UInt64(NX_DEVICELALTKEYMASK)
+        case .rightCommand:
+            return UInt64(NX_DEVICERCMDKEYMASK)
+        case .leftCommand:
+            return UInt64(NX_DEVICELCMDKEYMASK)
+        case .f13, .f14, .f15, .f16, .f17, .f18, .f19, .f20:
+            return 0
+        }
+    }
+
+    var modifierGroupSideMasks: UInt64 {
+        switch self {
+        case .rightOption, .leftOption:
+            return UInt64(NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK)
+        case .rightCommand, .leftCommand:
+            return UInt64(NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK)
+        case .f13, .f14, .f15, .f16, .f17, .f18, .f19, .f20:
+            return 0
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .rightOption:
+            return "右 Option (SayAll 推荐)"
+        case .leftOption:
+            return "左 Option"
+        case .rightCommand:
+            return "右 Command"
+        case .leftCommand:
+            return "左 Command"
+        case .f13:
+            return "F13"
+        case .f14:
+            return "F14"
+        case .f15:
+            return "F15"
+        case .f16:
+            return "F16"
+        case .f17:
+            return "F17"
+        case .f18:
+            return "F18"
+        case .f19:
+            return "F19"
+        case .f20:
+            return "F20"
+        }
+    }
+}
+
 struct ASRConfigSnapshot: Equatable {
     let operatingMode: OperatingMode
     let backendType: ASRBackendType
@@ -103,6 +224,67 @@ struct ASRConfigSnapshot: Equatable {
     let holdThresholdMs: Int
     let requestTimeoutSeconds: Double
     let isRawF5PassThrough: Bool
+    var remoteTriggerEnabled: Bool
+    var remoteTriggerKey: RemoteTriggerKey
+    var remoteTriggerRequireSyntheticMarker: Bool
+    var remoteTriggerEventUserData: Int64
+    var remoteInputDeviceUID: String
+    var remoteTailDrainMs: Int
+    var keyboardAvoidRemoteInputDevice: Bool
+
+    init(
+        operatingMode: OperatingMode,
+        backendType: ASRBackendType,
+        asrHubBaseURL: String,
+        asrHubProvider: ASRHubProvider,
+        llmPolishEnabled: Bool,
+        llmPolishSource: LLMPolishSource,
+        clientLLMBaseURL: String,
+        clientLLMModel: String,
+        clientLLMAPIKey: String,
+        clientLLMSystemPrompt: String,
+        openAIEndpointURL: String,
+        openAIModel: String,
+        openAIAPIKey: String,
+        soundFeedbackEnabled: Bool,
+        livePreviewEnabled: Bool,
+        holdThresholdMs: Int,
+        requestTimeoutSeconds: Double,
+        isRawF5PassThrough: Bool,
+        remoteTriggerEnabled: Bool = ASRConfig.defaultRemoteTriggerEnabled,
+        remoteTriggerKey: RemoteTriggerKey = ASRConfig.defaultRemoteTriggerKey,
+        remoteTriggerRequireSyntheticMarker: Bool = ASRConfig.defaultRemoteTriggerRequireSyntheticMarker,
+        remoteTriggerEventUserData: Int64 = ASRConfig.defaultRemoteTriggerEventUserData,
+        remoteInputDeviceUID: String = ASRConfig.defaultRemoteInputDeviceUID,
+        remoteTailDrainMs: Int = ASRConfig.defaultRemoteTailDrainMs,
+        keyboardAvoidRemoteInputDevice: Bool = ASRConfig.defaultKeyboardAvoidRemoteInputDevice
+    ) {
+        self.operatingMode = operatingMode
+        self.backendType = backendType
+        self.asrHubBaseURL = asrHubBaseURL
+        self.asrHubProvider = asrHubProvider
+        self.llmPolishEnabled = llmPolishEnabled
+        self.llmPolishSource = llmPolishSource
+        self.clientLLMBaseURL = clientLLMBaseURL
+        self.clientLLMModel = clientLLMModel
+        self.clientLLMAPIKey = clientLLMAPIKey
+        self.clientLLMSystemPrompt = clientLLMSystemPrompt
+        self.openAIEndpointURL = openAIEndpointURL
+        self.openAIModel = openAIModel
+        self.openAIAPIKey = openAIAPIKey
+        self.soundFeedbackEnabled = soundFeedbackEnabled
+        self.livePreviewEnabled = livePreviewEnabled
+        self.holdThresholdMs = holdThresholdMs
+        self.requestTimeoutSeconds = requestTimeoutSeconds
+        self.isRawF5PassThrough = isRawF5PassThrough
+        self.remoteTriggerEnabled = remoteTriggerEnabled
+        self.remoteTriggerKey = remoteTriggerKey
+        self.remoteTriggerRequireSyntheticMarker = remoteTriggerRequireSyntheticMarker
+        self.remoteTriggerEventUserData = remoteTriggerEventUserData
+        self.remoteInputDeviceUID = remoteInputDeviceUID
+        self.remoteTailDrainMs = remoteTailDrainMs
+        self.keyboardAvoidRemoteInputDevice = keyboardAvoidRemoteInputDevice
+    }
 
     static let defaults = ASRConfigSnapshot(
         operatingMode: .asr,
@@ -122,7 +304,14 @@ struct ASRConfigSnapshot: Equatable {
         livePreviewEnabled: true,
         holdThresholdMs: ASRConfig.defaultHoldThresholdMs,
         requestTimeoutSeconds: ASRConfig.defaultRequestTimeoutSeconds,
-        isRawF5PassThrough: true
+        isRawF5PassThrough: true,
+        remoteTriggerEnabled: ASRConfig.defaultRemoteTriggerEnabled,
+        remoteTriggerKey: ASRConfig.defaultRemoteTriggerKey,
+        remoteTriggerRequireSyntheticMarker: ASRConfig.defaultRemoteTriggerRequireSyntheticMarker,
+        remoteTriggerEventUserData: ASRConfig.defaultRemoteTriggerEventUserData,
+        remoteInputDeviceUID: ASRConfig.defaultRemoteInputDeviceUID,
+        remoteTailDrainMs: ASRConfig.defaultRemoteTailDrainMs,
+        keyboardAvoidRemoteInputDevice: ASRConfig.defaultKeyboardAvoidRemoteInputDevice
     )
 
     var normalizedASRHubBaseURL: String {
@@ -158,6 +347,22 @@ struct ASRConfigSnapshot: Equatable {
     var normalizedOpenAIModel: String {
         let trimmed = openAIModel.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? ASRConfig.defaultOpenAIModel : trimmed
+    }
+
+    var normalizedRemoteInputDeviceUID: String {
+        let trimmed = remoteInputDeviceUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? ASRConfig.defaultRemoteInputDeviceUID : trimmed
+    }
+
+    var keyboardAvoidedDeviceIdentifiers: [String] {
+        guard keyboardAvoidRemoteInputDevice else {
+            return []
+        }
+        let uid = normalizedRemoteInputDeviceUID
+        if uid == ASRConfig.defaultRemoteInputDeviceUID {
+            return [uid, ASRConfig.defaultRemoteInputDeviceAliasName]
+        }
+        return [uid]
     }
 
     /// 实际生效的润色来源（OpenAI 兼容 ASR 端点不经由 asr-hub，固定走客户端直连）
@@ -267,6 +472,14 @@ final class ASRConfig {
     static let defaultClientLLMSystemPrompt = "你是一个语音听写文字润色助手。请去除口语填充词（如呃、啊、那个、就是说）、修正明显同音错别字、补充合理标点并保持原意与语气，只输出润色后的最终文本，不要解释或加引号。"
     static let defaultHoldThresholdMs = 350
     static let defaultRequestTimeoutSeconds: Double = 35.0
+    static let defaultRemoteTriggerEnabled = false
+    static let defaultRemoteTriggerKey: RemoteTriggerKey = .rightOption
+    static let defaultRemoteTriggerRequireSyntheticMarker = true
+    static let defaultRemoteTriggerEventUserData: Int64 = 0x5849414F
+    static let defaultRemoteInputDeviceUID = "MiRemoteV2ch_UID"
+    static let defaultRemoteInputDeviceAliasName = "MiRemoteV 2ch"
+    static let defaultRemoteTailDrainMs = 180
+    static let defaultKeyboardAvoidRemoteInputDevice = true
 
     let configFileURL: URL
 
@@ -378,7 +591,14 @@ final class ASRConfig {
             livePreviewEnabled: latestDisk.livePreviewEnabled,
             holdThresholdMs: resolve(label: "长按阈值", loadedVal: loaded.holdThresholdMs, editedVal: edited.holdThresholdMs, diskVal: latestDisk.holdThresholdMs),
             requestTimeoutSeconds: resolve(label: "基础超时", loadedVal: loaded.requestTimeoutSeconds, editedVal: edited.requestTimeoutSeconds, diskVal: latestDisk.requestTimeoutSeconds),
-            isRawF5PassThrough: latestDisk.isRawF5PassThrough
+            isRawF5PassThrough: latestDisk.isRawF5PassThrough,
+            remoteTriggerEnabled: resolve(label: "启用远程麦克风触发", loadedVal: loaded.remoteTriggerEnabled, editedVal: edited.remoteTriggerEnabled, diskVal: latestDisk.remoteTriggerEnabled),
+            remoteTriggerKey: resolve(label: "远程触发按键", loadedVal: loaded.remoteTriggerKey, editedVal: edited.remoteTriggerKey, diskVal: latestDisk.remoteTriggerKey),
+            remoteTriggerRequireSyntheticMarker: resolve(label: "要求虚拟事件标记", loadedVal: loaded.remoteTriggerRequireSyntheticMarker, editedVal: edited.remoteTriggerRequireSyntheticMarker, diskVal: latestDisk.remoteTriggerRequireSyntheticMarker),
+            remoteTriggerEventUserData: resolve(label: "远程事件标记值", loadedVal: loaded.remoteTriggerEventUserData, editedVal: edited.remoteTriggerEventUserData, diskVal: latestDisk.remoteTriggerEventUserData),
+            remoteInputDeviceUID: resolve(label: "远程麦克风设备 UID", loadedVal: loaded.remoteInputDeviceUID, editedVal: edited.remoteInputDeviceUID, diskVal: latestDisk.remoteInputDeviceUID),
+            remoteTailDrainMs: resolve(label: "远程尾音排空延迟", loadedVal: loaded.remoteTailDrainMs, editedVal: edited.remoteTailDrainMs, diskVal: latestDisk.remoteTailDrainMs),
+            keyboardAvoidRemoteInputDevice: resolve(label: "键盘触发避让远程麦克风", loadedVal: loaded.keyboardAvoidRemoteInputDevice, editedVal: edited.keyboardAvoidRemoteInputDevice, diskVal: latestDisk.keyboardAvoidRemoteInputDevice)
         )
 
         return (merged, conflicts)
@@ -403,7 +623,14 @@ final class ASRConfig {
             "livePreviewEnabled": snapshot.livePreviewEnabled,
             "holdThresholdMs": snapshot.holdThresholdMs,
             "requestTimeoutSeconds": snapshot.requestTimeoutSeconds,
-            "isRawF5PassThrough": snapshot.isRawF5PassThrough
+            "isRawF5PassThrough": snapshot.isRawF5PassThrough,
+            "remoteTriggerEnabled": snapshot.remoteTriggerEnabled,
+            "remoteTriggerKey": snapshot.remoteTriggerKey.rawValue,
+            "remoteTriggerRequireSyntheticMarker": snapshot.remoteTriggerRequireSyntheticMarker,
+            "remoteTriggerEventUserData": snapshot.remoteTriggerEventUserData,
+            "remoteInputDeviceUID": snapshot.normalizedRemoteInputDeviceUID,
+            "remoteTailDrainMs": min(max(snapshot.remoteTailDrainMs, 0), 600),
+            "keyboardAvoidRemoteInputDevice": snapshot.keyboardAvoidRemoteInputDevice
         ]
         var data = try JSONSerialization.data(
             withJSONObject: dict,
@@ -470,6 +697,17 @@ final class ASRConfig {
 
             let isRawF5PassThrough = parseBool(dict["isRawF5PassThrough"]) ?? fallback.isRawF5PassThrough
 
+            let remoteTriggerEnabled = parseBool(dict["remoteTriggerEnabled"]) ?? fallback.remoteTriggerEnabled
+            let remoteTriggerKey = (dict["remoteTriggerKey"] as? String).flatMap(RemoteTriggerKey.init(rawValue:)) ?? fallback.remoteTriggerKey
+            let remoteTriggerRequireSyntheticMarker = parseBool(dict["remoteTriggerRequireSyntheticMarker"]) ?? fallback.remoteTriggerRequireSyntheticMarker
+            let remoteTriggerEventUserData = parseInt64(dict["remoteTriggerEventUserData"]) ?? fallback.remoteTriggerEventUserData
+            let rawRemoteInputUID = ((dict["remoteInputDeviceUID"] as? String) ?? fallback.remoteInputDeviceUID)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let remoteInputDeviceUID = rawRemoteInputUID.isEmpty ? defaultRemoteInputDeviceUID : rawRemoteInputUID
+            let rawRemoteTailDrainMs = parseInt(dict["remoteTailDrainMs"]) ?? fallback.remoteTailDrainMs
+            let clampedRemoteTailDrainMs = min(max(rawRemoteTailDrainMs, 0), 600)
+            let keyboardAvoidRemoteInputDevice = parseBool(dict["keyboardAvoidRemoteInputDevice"]) ?? fallback.keyboardAvoidRemoteInputDevice
+
             return .success(
                 ASRConfigSnapshot(
                     operatingMode: mode,
@@ -489,7 +727,14 @@ final class ASRConfig {
                     livePreviewEnabled: livePreview,
                     holdThresholdMs: clampedThreshold,
                     requestTimeoutSeconds: clampedTimeout,
-                    isRawF5PassThrough: isRawF5PassThrough
+                    isRawF5PassThrough: isRawF5PassThrough,
+                    remoteTriggerEnabled: remoteTriggerEnabled,
+                    remoteTriggerKey: remoteTriggerKey,
+                    remoteTriggerRequireSyntheticMarker: remoteTriggerRequireSyntheticMarker,
+                    remoteTriggerEventUserData: remoteTriggerEventUserData,
+                    remoteInputDeviceUID: remoteInputDeviceUID,
+                    remoteTailDrainMs: clampedRemoteTailDrainMs,
+                    keyboardAvoidRemoteInputDevice: keyboardAvoidRemoteInputDevice
                 )
             )
         } catch {
@@ -558,6 +803,20 @@ final class ASRConfig {
             return nil
         }
         return num.intValue
+    }
+
+    private static func parseInt64(_ val: Any?) -> Int64? {
+        if let num = val as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+            return num.int64Value
+        }
+        if let str = val as? String {
+            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X") {
+                return Int64(trimmed.dropFirst(2), radix: 16)
+            }
+            return Int64(trimmed)
+        }
+        return nil
     }
 
     private static func parseDouble(_ val: Any?) -> Double? {
@@ -680,7 +939,7 @@ final class ASRConfig {
         let didWrite = persist(snapshot, allowOverwriteCorrupted: allowOverwriteCorrupted)
         if didWrite && old != snapshot {
             KeyInterceptor.shared.log(
-                "[ASRConfig] 配置已保存: mode=\(snapshot.operatingMode.rawValue), target=\(snapshot.logSafeTargetDescription), sound=\(snapshot.soundFeedbackEnabled), livePreview=\(snapshot.livePreviewEnabled), rawF5=\(snapshot.isRawF5PassThrough), holdThresholdMs=\(snapshot.holdThresholdMs), baseTimeoutSec=\(String(format: "%.1f", snapshot.requestTimeoutSeconds))"
+                "[ASRConfig] 配置已保存: mode=\(snapshot.operatingMode.rawValue), target=\(snapshot.logSafeTargetDescription), sound=\(snapshot.soundFeedbackEnabled), livePreview=\(snapshot.livePreviewEnabled), rawF5=\(snapshot.isRawF5PassThrough), holdThresholdMs=\(snapshot.holdThresholdMs), baseTimeoutSec=\(String(format: "%.1f", snapshot.requestTimeoutSeconds)), remoteTrigger=\(snapshot.remoteTriggerEnabled)"
             )
         }
         return didWrite
@@ -708,7 +967,14 @@ final class ASRConfig {
                     livePreviewEnabled: cur.livePreviewEnabled,
                     holdThresholdMs: cur.holdThresholdMs,
                     requestTimeoutSeconds: cur.requestTimeoutSeconds,
-                    isRawF5PassThrough: cur.isRawF5PassThrough
+                    isRawF5PassThrough: cur.isRawF5PassThrough,
+                    remoteTriggerEnabled: cur.remoteTriggerEnabled,
+                    remoteTriggerKey: cur.remoteTriggerKey,
+                    remoteTriggerRequireSyntheticMarker: cur.remoteTriggerRequireSyntheticMarker,
+                    remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
+                    remoteInputDeviceUID: cur.remoteInputDeviceUID,
+                    remoteTailDrainMs: cur.remoteTailDrainMs,
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
                 )
             }
         }
@@ -736,7 +1002,14 @@ final class ASRConfig {
                     livePreviewEnabled: cur.livePreviewEnabled,
                     holdThresholdMs: cur.holdThresholdMs,
                     requestTimeoutSeconds: cur.requestTimeoutSeconds,
-                    isRawF5PassThrough: cur.isRawF5PassThrough
+                    isRawF5PassThrough: cur.isRawF5PassThrough,
+                    remoteTriggerEnabled: cur.remoteTriggerEnabled,
+                    remoteTriggerKey: cur.remoteTriggerKey,
+                    remoteTriggerRequireSyntheticMarker: cur.remoteTriggerRequireSyntheticMarker,
+                    remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
+                    remoteInputDeviceUID: cur.remoteInputDeviceUID,
+                    remoteTailDrainMs: cur.remoteTailDrainMs,
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
                 )
             }
         }
@@ -764,7 +1037,14 @@ final class ASRConfig {
                     livePreviewEnabled: cur.livePreviewEnabled,
                     holdThresholdMs: cur.holdThresholdMs,
                     requestTimeoutSeconds: cur.requestTimeoutSeconds,
-                    isRawF5PassThrough: cur.isRawF5PassThrough
+                    isRawF5PassThrough: cur.isRawF5PassThrough,
+                    remoteTriggerEnabled: cur.remoteTriggerEnabled,
+                    remoteTriggerKey: cur.remoteTriggerKey,
+                    remoteTriggerRequireSyntheticMarker: cur.remoteTriggerRequireSyntheticMarker,
+                    remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
+                    remoteInputDeviceUID: cur.remoteInputDeviceUID,
+                    remoteTailDrainMs: cur.remoteTailDrainMs,
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
                 )
             }
         }
@@ -792,7 +1072,14 @@ final class ASRConfig {
                     livePreviewEnabled: cur.livePreviewEnabled,
                     holdThresholdMs: cur.holdThresholdMs,
                     requestTimeoutSeconds: cur.requestTimeoutSeconds,
-                    isRawF5PassThrough: cur.isRawF5PassThrough
+                    isRawF5PassThrough: cur.isRawF5PassThrough,
+                    remoteTriggerEnabled: cur.remoteTriggerEnabled,
+                    remoteTriggerKey: cur.remoteTriggerKey,
+                    remoteTriggerRequireSyntheticMarker: cur.remoteTriggerRequireSyntheticMarker,
+                    remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
+                    remoteInputDeviceUID: cur.remoteInputDeviceUID,
+                    remoteTailDrainMs: cur.remoteTailDrainMs,
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
                 )
             }
         }
@@ -820,7 +1107,14 @@ final class ASRConfig {
                     livePreviewEnabled: cur.livePreviewEnabled,
                     holdThresholdMs: cur.holdThresholdMs,
                     requestTimeoutSeconds: cur.requestTimeoutSeconds,
-                    isRawF5PassThrough: cur.isRawF5PassThrough
+                    isRawF5PassThrough: cur.isRawF5PassThrough,
+                    remoteTriggerEnabled: cur.remoteTriggerEnabled,
+                    remoteTriggerKey: cur.remoteTriggerKey,
+                    remoteTriggerRequireSyntheticMarker: cur.remoteTriggerRequireSyntheticMarker,
+                    remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
+                    remoteInputDeviceUID: cur.remoteInputDeviceUID,
+                    remoteTailDrainMs: cur.remoteTailDrainMs,
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
                 )
             }
         }
@@ -848,7 +1142,14 @@ final class ASRConfig {
                     livePreviewEnabled: cur.livePreviewEnabled,
                     holdThresholdMs: cur.holdThresholdMs,
                     requestTimeoutSeconds: cur.requestTimeoutSeconds,
-                    isRawF5PassThrough: cur.isRawF5PassThrough
+                    isRawF5PassThrough: cur.isRawF5PassThrough,
+                    remoteTriggerEnabled: cur.remoteTriggerEnabled,
+                    remoteTriggerKey: cur.remoteTriggerKey,
+                    remoteTriggerRequireSyntheticMarker: cur.remoteTriggerRequireSyntheticMarker,
+                    remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
+                    remoteInputDeviceUID: cur.remoteInputDeviceUID,
+                    remoteTailDrainMs: cur.remoteTailDrainMs,
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
                 )
             }
         }
@@ -876,7 +1177,14 @@ final class ASRConfig {
                     livePreviewEnabled: newValue,
                     holdThresholdMs: cur.holdThresholdMs,
                     requestTimeoutSeconds: cur.requestTimeoutSeconds,
-                    isRawF5PassThrough: cur.isRawF5PassThrough
+                    isRawF5PassThrough: cur.isRawF5PassThrough,
+                    remoteTriggerEnabled: cur.remoteTriggerEnabled,
+                    remoteTriggerKey: cur.remoteTriggerKey,
+                    remoteTriggerRequireSyntheticMarker: cur.remoteTriggerRequireSyntheticMarker,
+                    remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
+                    remoteInputDeviceUID: cur.remoteInputDeviceUID,
+                    remoteTailDrainMs: cur.remoteTailDrainMs,
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
                 )
             }
         }
@@ -904,9 +1212,121 @@ final class ASRConfig {
                     livePreviewEnabled: cur.livePreviewEnabled,
                     holdThresholdMs: cur.holdThresholdMs,
                     requestTimeoutSeconds: cur.requestTimeoutSeconds,
-                    isRawF5PassThrough: newValue
+                    isRawF5PassThrough: newValue,
+                    remoteTriggerEnabled: cur.remoteTriggerEnabled,
+                    remoteTriggerKey: cur.remoteTriggerKey,
+                    remoteTriggerRequireSyntheticMarker: cur.remoteTriggerRequireSyntheticMarker,
+                    remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
+                    remoteInputDeviceUID: cur.remoteInputDeviceUID,
+                    remoteTailDrainMs: cur.remoteTailDrainMs,
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
                 )
             }
+        }
+    }
+
+    var remoteTriggerEnabled: Bool {
+        get { snapshot().remoteTriggerEnabled }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.remoteTriggerEnabled = newValue
+                return next
+            }
+        }
+    }
+
+    var remoteTriggerKey: RemoteTriggerKey {
+        get { snapshot().remoteTriggerKey }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.remoteTriggerKey = newValue
+                return next
+            }
+        }
+    }
+
+    var remoteTriggerRequireSyntheticMarker: Bool {
+        get { snapshot().remoteTriggerRequireSyntheticMarker }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.remoteTriggerRequireSyntheticMarker = newValue
+                return next
+            }
+        }
+    }
+
+    var remoteTriggerEventUserData: Int64 {
+        get { snapshot().remoteTriggerEventUserData }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.remoteTriggerEventUserData = newValue
+                return next
+            }
+        }
+    }
+
+    var remoteInputDeviceUID: String {
+        get { snapshot().remoteInputDeviceUID }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = trimmed.isEmpty ? Self.defaultRemoteInputDeviceUID : trimmed
+            mutateAndPersist { cur in
+                var next = cur
+                next.remoteInputDeviceUID = normalized
+                return next
+            }
+        }
+    }
+
+    var remoteTailDrainMs: Int {
+        get { snapshot().remoteTailDrainMs }
+        set {
+            let clamped = min(max(newValue, 0), 600)
+            mutateAndPersist { cur in
+                var next = cur
+                next.remoteTailDrainMs = clamped
+                return next
+            }
+        }
+    }
+
+    var keyboardAvoidRemoteInputDevice: Bool {
+        get { snapshot().keyboardAvoidRemoteInputDevice }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.keyboardAvoidRemoteInputDevice = newValue
+                return next
+            }
+        }
+    }
+
+    func saveRemoteTriggerSettings(
+        enabled: Bool,
+        triggerKey: RemoteTriggerKey,
+        requireSyntheticMarker: Bool,
+        eventUserData: Int64,
+        inputDeviceUID: String,
+        tailDrainMs: Int,
+        keyboardAvoidRemoteInputDevice: Bool
+    ) {
+        let trimmedUID = inputDeviceUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedUID = trimmedUID.isEmpty ? Self.defaultRemoteInputDeviceUID : trimmedUID
+        let clampedDrain = min(max(tailDrainMs, 0), 600)
+        mutateAndPersist { cur in
+            var next = cur
+            next.remoteTriggerEnabled = enabled
+            next.remoteTriggerKey = triggerKey
+            next.remoteTriggerRequireSyntheticMarker = requireSyntheticMarker
+            next.remoteTriggerEventUserData = eventUserData
+            next.remoteInputDeviceUID = normalizedUID
+            next.remoteTailDrainMs = clampedDrain
+            next.keyboardAvoidRemoteInputDevice = keyboardAvoidRemoteInputDevice
+            return next
         }
     }
 
@@ -962,7 +1382,14 @@ final class ASRConfig {
                 livePreviewEnabled: cur.livePreviewEnabled,
                 holdThresholdMs: clampedThreshold,
                 requestTimeoutSeconds: clampedTimeout,
-                isRawF5PassThrough: cur.isRawF5PassThrough
+                isRawF5PassThrough: cur.isRawF5PassThrough,
+                remoteTriggerEnabled: cur.remoteTriggerEnabled,
+                remoteTriggerKey: cur.remoteTriggerKey,
+                remoteTriggerRequireSyntheticMarker: cur.remoteTriggerRequireSyntheticMarker,
+                remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
+                remoteInputDeviceUID: cur.remoteInputDeviceUID,
+                remoteTailDrainMs: cur.remoteTailDrainMs,
+                keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
             )
         }
     }
@@ -1021,7 +1448,7 @@ final class ASRConfig {
             }
             if changed || previous != fresh {
                 KeyInterceptor.shared.log(
-                    "[ASRConfig] 已从配置文件同步: path=\(configFileURL.path), mode=\(fresh.operatingMode.rawValue), target=\(fresh.logSafeTargetDescription), sound=\(fresh.soundFeedbackEnabled), livePreview=\(fresh.livePreviewEnabled), rawF5=\(fresh.isRawF5PassThrough), holdThresholdMs=\(fresh.holdThresholdMs), baseTimeoutSec=\(String(format: "%.1f", fresh.requestTimeoutSeconds))"
+                    "[ASRConfig] 已从配置文件同步: path=\(configFileURL.path), mode=\(fresh.operatingMode.rawValue), target=\(fresh.logSafeTargetDescription), sound=\(fresh.soundFeedbackEnabled), livePreview=\(fresh.livePreviewEnabled), rawF5=\(fresh.isRawF5PassThrough), holdThresholdMs=\(fresh.holdThresholdMs), baseTimeoutSec=\(String(format: "%.1f", fresh.requestTimeoutSeconds)), remoteTrigger=\(fresh.remoteTriggerEnabled)"
                 )
             }
             return changed || wasCorrupted
@@ -1053,7 +1480,7 @@ final class ASRConfig {
 
         if old != updated && didWrite {
             KeyInterceptor.shared.log(
-                "[ASRConfig] 配置已保存: mode=\(updated.operatingMode.rawValue), target=\(updated.logSafeTargetDescription), sound=\(updated.soundFeedbackEnabled), livePreview=\(updated.livePreviewEnabled), rawF5=\(updated.isRawF5PassThrough), holdThresholdMs=\(updated.holdThresholdMs), baseTimeoutSec=\(String(format: "%.1f", updated.requestTimeoutSeconds))"
+                "[ASRConfig] 配置已保存: mode=\(updated.operatingMode.rawValue), target=\(updated.logSafeTargetDescription), sound=\(updated.soundFeedbackEnabled), livePreview=\(updated.livePreviewEnabled), rawF5=\(updated.isRawF5PassThrough), holdThresholdMs=\(updated.holdThresholdMs), baseTimeoutSec=\(String(format: "%.1f", updated.requestTimeoutSeconds)), remoteTrigger=\(updated.remoteTriggerEnabled)"
             )
         }
     }

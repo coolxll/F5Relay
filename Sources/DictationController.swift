@@ -61,6 +61,55 @@ enum DictationState: Equatable {
     }
 }
 
+enum DictationTriggerSource: Equatable {
+    case keyboard
+    case remoteMic
+}
+
+enum RemotePTTReleaseDecision: Equatable {
+    case ignore
+    case discardTooShort(elapsedSec: TimeInterval)
+    case stopImmediately(elapsedSec: TimeInterval)
+    case drainThenStop(delayMs: Int, elapsedSec: TimeInterval)
+}
+
+enum RemotePTTPolicy {
+    static func canStartSession(
+        currentState: DictationState,
+        activeSource: DictationTriggerSource?,
+        incomingSource: DictationTriggerSource
+    ) -> Bool {
+        return currentState == .idle && activeSource == nil
+    }
+
+    static func evaluateRemoteRelease(
+        currentState: DictationState,
+        activeSource: DictationTriggerSource?,
+        isDrainingTail: Bool,
+        pressStartUptime: TimeInterval,
+        releaseUptime: TimeInterval,
+        minRecordingDurationSec: TimeInterval,
+        tailDrainMs: Int
+    ) -> RemotePTTReleaseDecision {
+        guard currentState == .recordingPendingHold,
+              activeSource == .remoteMic,
+              !isDrainingTail else {
+            return .ignore
+        }
+
+        let elapsedSec = max(0, releaseUptime - pressStartUptime)
+        if elapsedSec < minRecordingDurationSec {
+            return .discardTooShort(elapsedSec: elapsedSec)
+        }
+
+        let clampedDrain = min(max(tailDrainMs, 0), 600)
+        if clampedDrain == 0 {
+            return .stopImmediately(elapsedSec: elapsedSec)
+        }
+        return .drainThenStop(delayMs: clampedDrain, elapsedSec: elapsedSec)
+    }
+}
+
 final class DictationController {
     static let shared = DictationController()
 
@@ -85,11 +134,14 @@ final class DictationController {
     var onPermissionChanged: (() -> Void)?
 
     private var activeSessionID: UUID?
+    private var activeTriggerSource: DictationTriggerSource?
     private var activeTargetFocus: TargetFocusContext?
     private var activeSessionConfig: ASRConfigSnapshot?
     private var pressStartUptime: TimeInterval = 0
     private var recordingStartDate: Date = Date()
     private var maxDurationTimer: Timer?
+    private var pendingTailDrainWorkItem: DispatchWorkItem?
+    private var isDrainingRemoteTail: Bool = false
     private var activeASRTask: URLSessionDataTask?
     private var activeStreamingSession: ASRStreamingSession?
     private var activeStreamingProvider: String?
@@ -104,8 +156,12 @@ final class DictationController {
 
         switch state {
         case .idle:
-            startRecordingSession(handsFreeInitially: false, pressUptime: uptime)
+            startRecordingSession(handsFreeInitially: false, pressUptime: uptime, source: .keyboard)
         case .recordingHandsFree:
+            guard activeTriggerSource == .keyboard || activeTriggerSource == nil else {
+                KeyInterceptor.shared.log("[DictationController] 当前为远程麦会话，忽略本机键盘触发")
+                return
+            }
             KeyInterceptor.shared.log("[DictationController] 免提模式下再次按键，结束录音并开始识别")
             stopAndTranscribe(stopUptime: uptime)
         case .recordingPendingHold, .transcribing:
@@ -115,7 +171,7 @@ final class DictationController {
 
     func handleTriggerKeyUp(uptime: TimeInterval) {
         assert(Thread.isMainThread)
-        guard state == .recordingPendingHold else { return }
+        guard state == .recordingPendingHold, activeTriggerSource == .keyboard else { return }
 
         let elapsedMs = max(0, (uptime - pressStartUptime) * 1000.0)
         let thresholdMs = Double(ASRConfig.shared.snapshot().holdThresholdMs)
@@ -134,11 +190,83 @@ final class DictationController {
         }
     }
 
+    func handleRemoteTriggerKeyDown(at uptime: TimeInterval) {
+        assert(Thread.isMainThread)
+
+        guard RemotePTTPolicy.canStartSession(
+            currentState: state,
+            activeSource: activeTriggerSource,
+            incomingSource: .remoteMic
+        ) else {
+            KeyInterceptor.shared.log(
+                "[DictationController] 当前已有活跃会话 (state=\(state), source=\(String(describing: activeTriggerSource)))，忽略远程麦按下"
+            )
+            return
+        }
+
+        startRecordingSession(handsFreeInitially: false, pressUptime: uptime, source: .remoteMic)
+    }
+
+    func handleRemoteTriggerKeyUp(at uptime: TimeInterval) {
+        assert(Thread.isMainThread)
+
+        let cfg = activeSessionConfig ?? ASRConfig.shared.snapshot()
+        let decision = RemotePTTPolicy.evaluateRemoteRelease(
+            currentState: state,
+            activeSource: activeTriggerSource,
+            isDrainingTail: isDrainingRemoteTail,
+            pressStartUptime: pressStartUptime,
+            releaseUptime: uptime,
+            minRecordingDurationSec: Self.minRecordingDurationSec,
+            tailDrainMs: cfg.remoteTailDrainMs
+        )
+
+        switch decision {
+        case .ignore:
+            return
+        case .discardTooShort(let elapsedSec):
+            KeyInterceptor.shared.log(
+                "[DictationController] 远程麦按住时长过短 (\(String(format: "%.2f", elapsedSec))s < \(String(format: "%.2f", Self.minRecordingDurationSec))s)，已丢弃"
+            )
+            clearActiveSessionState()
+            resetStreamingState(cancelSession: true)
+            audioRecorder.cancelRecording()
+            state = .idle
+            hud.showToast(style: .warning, title: "录音过短", subtitle: nil, duration: 1.4)
+        case .stopImmediately(let elapsedSec):
+            KeyInterceptor.shared.log(
+                "[DictationController] 远程麦松开 (\(String(format: "%.2f", elapsedSec))s, tailDrain=0ms)，立即结束录音并识别"
+            )
+            stopAndTranscribe(stopUptime: uptime, measuredHoldDurationSec: elapsedSec)
+        case .drainThenStop(let delayMs, let elapsedSec):
+            guard let sessionID = activeSessionID else { return }
+            KeyInterceptor.shared.log(
+                "[DictationController] 远程麦松开 (\(String(format: "%.2f", elapsedSec))s)，等待 \(delayMs)ms 尾音缓冲后停录转写"
+            )
+            cancelPendingTailDrain()
+            isDrainingRemoteTail = true
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                guard self.activeSessionID == sessionID,
+                      self.activeTriggerSource == .remoteMic,
+                      self.state == .recordingPendingHold else { return }
+                self.pendingTailDrainWorkItem = nil
+                self.isDrainingRemoteTail = false
+                self.stopAndTranscribe(
+                    stopUptime: ProcessInfo.processInfo.systemUptime,
+                    measuredHoldDurationSec: elapsedSec
+                )
+            }
+            pendingTailDrainWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: workItem)
+        }
+    }
+
     func handleCancelKeyDown() {
         assert(Thread.isMainThread)
         guard state.isActive else { return }
 
-        KeyInterceptor.shared.log("[DictationController] 收到 Esc 取消指令 (原状态: \(state))")
+        KeyInterceptor.shared.log("[DictationController] 收到 Esc 取消指令 (原状态: \(state), source=\(String(describing: activeTriggerSource)), draining=\(isDrainingRemoteTail))")
         cancelActiveSession(showCancelledToast: true)
     }
 
@@ -150,7 +278,7 @@ final class DictationController {
         switch state {
         case .idle:
             KeyInterceptor.shared.log("[DictationController] 菜单触发测试：开始免提听写")
-            startRecordingSession(handsFreeInitially: true, pressUptime: nowUptime)
+            startRecordingSession(handsFreeInitially: true, pressUptime: nowUptime, source: .keyboard)
         case .recordingPendingHold, .recordingHandsFree:
             KeyInterceptor.shared.log("[DictationController] 菜单触发测试：结束录音并识别")
             stopAndTranscribe(stopUptime: nowUptime)
@@ -163,10 +291,7 @@ final class DictationController {
         assert(Thread.isMainThread)
         let wasActive = state.isActive
 
-        invalidateMaxDurationTimer()
-        activeSessionID = nil
-        activeTargetFocus = nil
-        activeSessionConfig = nil
+        clearActiveSessionState()
         activeASRTask?.cancel()
         activeASRTask = nil
         resetStreamingState(cancelSession: true)
@@ -180,7 +305,11 @@ final class DictationController {
         }
     }
 
-    private func startRecordingSession(handsFreeInitially: Bool, pressUptime: TimeInterval) {
+    private func startRecordingSession(
+        handsFreeInitially: Bool,
+        pressUptime: TimeInterval,
+        source: DictationTriggerSource
+    ) {
         let authStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         switch authStatus {
         case .notDetermined:
@@ -215,16 +344,43 @@ final class DictationController {
         let startDate = Date()
         let cfg = ASRConfig.shared.snapshot()
 
+        let inputSelection: AudioInputSelection
+        let hudSourceBadge: String?
+        switch source {
+        case .remoteMic:
+            let targetID = cfg.normalizedRemoteInputDeviceUID
+            let devices = AudioDeviceManager.listInputDevices()
+            let resolvedDevice = AudioDeviceManager.findInputDevice(matching: targetID, in: devices)
+            let selection = AudioInputSelection.strictDevice(
+                identifier: targetID,
+                displayName: resolvedDevice?.name
+            )
+            if case .failure(let deviceError) = AudioDeviceManager.resolveDevice(for: selection, in: devices) {
+                KeyInterceptor.shared.log("[DictationController] 远程麦设备不可用，已中止录音（绝不回退本机麦）: \(deviceError.localizedDescription)")
+                hud.showToast(style: .error, title: deviceError.localizedDescription, subtitle: nil, duration: 2.2)
+                return
+            }
+            inputSelection = selection
+            hudSourceBadge = resolvedDevice?.name ?? "远程麦"
+            KeyInterceptor.shared.log("[DictationController] 启动远程麦 PTT 录音，严格绑定设备: \(hudSourceBadge ?? targetID) (\(targetID))")
+        case .keyboard:
+            inputSelection = .systemDefault(avoidingIdentifiers: cfg.keyboardAvoidedDeviceIdentifiers)
+            hudSourceBadge = nil
+        }
+
+        clearActiveSessionState()
         resetStreamingState(cancelSession: true)
         activeSessionID = sessionID
+        activeTriggerSource = source
         activeTargetFocus = TargetFocusContext.captureCurrent()
         activeSessionConfig = cfg
         pressStartUptime = pressUptime
         recordingStartDate = startDate
-        state = handsFreeInitially ? .recordingHandsFree : .recordingPendingHold
+        let effectiveHandsFree = (source == .remoteMic) ? false : handsFreeInitially
+        state = effectiveHandsFree ? .recordingHandsFree : .recordingPendingHold
 
         playFeedbackSound(named: "Tink")
-        hud.showRecording(handsFree: handsFreeInitially, startDate: startDate)
+        hud.showRecording(handsFree: effectiveHandsFree, startDate: startDate, sourceBadge: hudSourceBadge)
         scheduleMaxDurationTimer(for: sessionID)
 
         if cfg.supportsLiveStreaming, let stream = ASRStreamingSession(config: cfg) {
@@ -330,6 +486,7 @@ final class DictationController {
 
         audioRecorder.startRecording(
             sessionID: sessionID,
+            preferredInputDevice: inputSelection,
             onLevel: { [weak self] level in
                 guard let self = self, self.activeSessionID == sessionID else { return }
                 if self.state == .recordingPendingHold || self.state == .recordingHandsFree {
@@ -339,13 +496,10 @@ final class DictationController {
             onError: { [weak self] error in
                 guard let self = self, self.activeSessionID == sessionID else { return }
                 KeyInterceptor.shared.log("[DictationController] 录音引擎异常: \(error.localizedDescription)")
-                self.invalidateMaxDurationTimer()
-                self.activeSessionID = nil
-                self.activeTargetFocus = nil
-                self.activeSessionConfig = nil
+                self.clearActiveSessionState()
                 self.resetStreamingState(cancelSession: true)
                 self.state = .idle
-                self.hud.showToast(style: .error, title: error.localizedDescription, subtitle: nil, duration: 1.8)
+                self.hud.showToast(style: .error, title: error.localizedDescription, subtitle: nil, duration: 2.2)
             },
             onWarning: { [weak self] warning in
                 guard let self = self, self.activeSessionID == sessionID else { return }
@@ -355,27 +509,32 @@ final class DictationController {
         )
     }
 
-    private func stopAndTranscribe(stopUptime: TimeInterval) {
+    private func stopAndTranscribe(stopUptime: TimeInterval, measuredHoldDurationSec: TimeInterval? = nil) {
         guard let sessionID = activeSessionID,
               state == .recordingPendingHold || state == .recordingHandsFree else {
             return
         }
 
         invalidateMaxDurationTimer()
+        cancelPendingTailDrain()
 
         let cfg = activeSessionConfig ?? ASRConfig.shared.snapshot()
-        let effectiveMinDurationSec = min(
-            Self.minRecordingDurationSec,
-            Double(cfg.holdThresholdMs) / 1000.0 * 0.8
-        )
-        let elapsedSec = max(0, stopUptime - pressStartUptime)
+        let source = activeTriggerSource ?? .keyboard
+        let effectiveMinDurationSec: TimeInterval
+        if source == .remoteMic {
+            effectiveMinDurationSec = Self.minRecordingDurationSec
+        } else {
+            effectiveMinDurationSec = min(
+                Self.minRecordingDurationSec,
+                Double(cfg.holdThresholdMs) / 1000.0 * 0.8
+            )
+        }
+        let elapsedSec = measuredHoldDurationSec ?? max(0, stopUptime - pressStartUptime)
         if elapsedSec < effectiveMinDurationSec {
             KeyInterceptor.shared.log(
                 "[DictationController] 录音时长过短 (\(String(format: "%.2f", elapsedSec))s < \(String(format: "%.2f", effectiveMinDurationSec))s)，已丢弃"
             )
-            activeSessionID = nil
-            activeTargetFocus = nil
-            activeSessionConfig = nil
+            clearActiveSessionState()
             resetStreamingState(cancelSession: true)
             audioRecorder.cancelRecording()
             state = .idle
@@ -404,9 +563,7 @@ final class DictationController {
                 KeyInterceptor.shared.log(
                     "[DictationController] 采集音频有效字节不足 (pcmBytes=\(recording.pcmByteCount), elapsed=\(String(format: "%.2f", elapsedSec))s)"
                 )
-                self.activeSessionID = nil
-                self.activeTargetFocus = nil
-                self.activeSessionConfig = nil
+                self.clearActiveSessionState()
                 self.resetStreamingState(cancelSession: true)
                 self.state = .idle
                 let msg = elapsedSec < 0.5 ? "录音过短" : "未采集到有效音频"
@@ -476,9 +633,7 @@ final class DictationController {
             if cfg.shouldUseClientDirectLLMPolish {
                 let rawTrimmed = transcription.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if rawTrimmed.isEmpty {
-                    activeSessionID = nil
-                    activeTargetFocus = nil
-                    activeSessionConfig = nil
+                    clearActiveSessionState()
                     resetStreamingState(cancelSession: false)
                     state = .idle
                     handleTranscriptionSuccess(transcription, expectedTargetFocus: expectedTargetFocus)
@@ -502,9 +657,7 @@ final class DictationController {
                     guard self.activeSessionID == sessionID else { return }
 
                     self.activeASRTask = nil
-                    self.activeSessionID = nil
-                    self.activeTargetFocus = nil
-                    self.activeSessionConfig = nil
+                    self.clearActiveSessionState()
                     self.resetStreamingState(cancelSession: false)
                     self.state = .idle
 
@@ -542,9 +695,7 @@ final class DictationController {
                 return
             }
 
-            activeSessionID = nil
-            activeTargetFocus = nil
-            activeSessionConfig = nil
+            clearActiveSessionState()
             resetStreamingState(cancelSession: false)
             state = .idle
             if let llmError = transcription.llmError, !llmError.isEmpty {
@@ -553,9 +704,7 @@ final class DictationController {
             handleTranscriptionSuccess(transcription, expectedTargetFocus: expectedTargetFocus)
 
         case .failure(let error):
-            activeSessionID = nil
-            activeTargetFocus = nil
-            activeSessionConfig = nil
+            clearActiveSessionState()
             resetStreamingState(cancelSession: false)
             state = .idle
             if case .cancelled = error { return }
@@ -662,6 +811,21 @@ final class DictationController {
     private func invalidateMaxDurationTimer() {
         maxDurationTimer?.invalidate()
         maxDurationTimer = nil
+    }
+
+    private func cancelPendingTailDrain() {
+        pendingTailDrainWorkItem?.cancel()
+        pendingTailDrainWorkItem = nil
+        isDrainingRemoteTail = false
+    }
+
+    private func clearActiveSessionState() {
+        invalidateMaxDurationTimer()
+        cancelPendingTailDrain()
+        activeSessionID = nil
+        activeTriggerSource = nil
+        activeTargetFocus = nil
+        activeSessionConfig = nil
     }
 
     private func playFeedbackSound(named soundName: String) {

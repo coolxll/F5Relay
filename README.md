@@ -44,6 +44,20 @@
 * **按音频时长动态超时**：
   * 基于基础超时下限（默认 `35s`）与录制时长自动缩放（普通模式 `duration * 1.8 + 20s`，服务端 LLM 润色模式 `duration * 2.5 + 35s`，上限 `360s`），避免长口述或润色触发误超时。
 
+### 4. 远程麦联动（适配 SayAll / 虚拟麦）
+
+* **SayAll 快捷键联动（零干扰本机键盘）**：
+  * 在 SayAll 中将语音键设为 **右 Option（`Right Option`）**，并在 F5Relay 设置窗口的 **「远程麦联动 (SayAll / 虚拟麦)」** 区域开启 **启用远程麦联动**。
+  * 默认勾选 **「仅拦截 SayAll 合成事件标记 (`0x5849414F`)」**：F5Relay 仅吞掉带有 SayAll `"XIAO"` 合成标记的触发事件，Mac 本机物理键盘上的右 Option（`userData == 0`）原样放行、绝不误拦截。
+* **严格 CoreAudio 设备绑定（绝不静默回退本机麦）**：
+  * 远程麦触发时，F5Relay 通过 CoreAudio `kAudioOutputUnitProperty_CurrentDevice` 直接将录音引擎的 `AudioUnit` 绑定至目标虚拟麦设备（默认 `MiRemoteV2ch_UID` / `MiRemoteV 2ch`），**绝不修改 macOS 系统默认输入设备**。
+  * 若目标虚拟麦不可用或录音途中设备变更导致丢失，F5Relay 会立即中止并报错提示，**绝不静默回退到 Mac 内置麦克风**。
+* **本机键盘听写自动避开远程虚拟麦**：
+  * 默认开启 **「本机键盘听写自动避开远程虚拟麦」**：即使 SayAll 将系统默认输入临时切为 `MiRemoteV 2ch`，使用本机键盘麦克风键听写时仍会自动避开该虚拟麦并选用本机/外接真实麦克风。
+* **严格按住说话（Push-to-Talk）与尾音缓冲**：
+  * 远程麦会话严格遵循 **Push-to-Talk**（不会因短按进入免提模式），松开遥控器语音键后默认保留 **180ms**（可配置 `0–600ms`）尾音缓冲再停录转写，避免蓝牙音频尾帧被截断；录音、尾音缓冲与转写期间均支持 `Esc` 取消。
+  * **硬件限制说明**：小米 RC003 等蓝牙语音遥控器硬件单次语音流存在约 **60 秒**上限，超长口述建议分段松手或改用本机麦克风免提模式。
+
 ---
 
 ## 独立配置文件 (`~/.config/f5relay/config.json`)
@@ -78,6 +92,7 @@ F5Relay/
 │   ├── ObjCBridge.m                  # Obj-C 异常捕获与 IOKit 按设备 HID 映射封装
 │   ├── HIDMappingManager.swift       # IOKit 按 RegistryID 独立麦克风映射与所有权状态机
 │   ├── ASRConfig.swift               # 配置模型与 ~/.config/f5relay/config.json 安全原子读写
+│   ├── AudioDeviceManager.swift      # CoreAudio 输入设备枚举、严格远程麦解析与 AudioUnit 绑定
 │   ├── AudioRecorder.swift           # AVAudioEngine 16kHz PCM16 录音与内存 WAV 封装
 │   ├── ASRClient.swift               # asr-hub / OpenAI 兼容转写、服务端/直连 LLM 润色与健康检查
 │   ├── RecordingHUD.swift            # 非抢焦毛玻璃悬浮胶囊 HUD 与 7 柱波形
@@ -85,6 +100,8 @@ F5Relay/
 │   ├── TranscriptHistory.swift       # 本机识别历史持久化存储 (~/.config/f5relay/history.json)
 │   ├── DictationController.swift     # 听写状态机、双路径 LLM 润色与防误触/超时守卫
 │   └── ConfigWindowController.swift  # 原生在线语音与 LLM 润色设置窗口
+├── Tests/
+│   └── run_tests.swift               # 零 Xcode 依赖的独立 swiftc 单元测试套件
 └── README.md
 ```
 

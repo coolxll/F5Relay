@@ -50,6 +50,18 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     private var holdThresholdField: NSTextField!
     private var baseTimeoutField: NSTextField!
 
+    // 远程麦联动 (SayAll / 虚拟麦)
+    private var remoteTriggerEnabledCheckbox: NSButton!
+    private var remoteTriggerKeyPopup: NSPopUpButton!
+    private var remoteRequireMarkerCheckbox: NSButton!
+    private var remoteInputDevicePopup: NSPopUpButton!
+    private var refreshAudioDevicesButton: NSButton!
+    private var remoteInputDeviceField: NSTextField!
+    private var remoteTailDrainField: NSTextField!
+    private var keyboardAvoidRemoteMicCheckbox: NSButton!
+
+    private static let customRemoteDeviceSentinel = "__CUSTOM_REMOTE_DEVICE__"
+
     // 底部区域
     private var errorLabel: NSTextField!
     private var saveButton: NSButton!
@@ -483,6 +495,80 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         timeoutStack.orientation = .horizontal
         timeoutStack.spacing = 8
         rootStack.addArrangedSubview(makeRow(label: "基础超时:", control: timeoutStack))
+
+        rootStack.addArrangedSubview(makeSeparator())
+
+        // MARK: - 6. 远程麦联动 (SayAll / 虚拟麦)
+        rootStack.addArrangedSubview(makeSectionHeader("远程麦联动 (SayAll / 虚拟麦)"))
+
+        remoteTriggerEnabledCheckbox = NSButton(
+            checkboxWithTitle: "启用远程麦联动（严格按住说话 PTT，独立绑定虚拟麦）",
+            target: self,
+            action: #selector(remoteTriggerSettingsChanged)
+        )
+        rootStack.addArrangedSubview(makeIndentedRow(control: remoteTriggerEnabledCheckbox))
+
+        remoteTriggerKeyPopup = NSPopUpButton()
+        remoteTriggerKeyPopup.target = self
+        remoteTriggerKeyPopup.action = #selector(remoteTriggerSettingsChanged)
+        for key in RemoteTriggerKey.allCases {
+            remoteTriggerKeyPopup.addItem(withTitle: key.displayName)
+            remoteTriggerKeyPopup.lastItem?.representedObject = key.rawValue
+        }
+        rootStack.addArrangedSubview(makeRow(label: "远程触发键:", control: remoteTriggerKeyPopup))
+
+        remoteRequireMarkerCheckbox = NSButton(
+            checkboxWithTitle: "仅拦截 SayAll 合成事件标记 (0x5849414F，本机物理键盘原样放行)",
+            target: self,
+            action: nil
+        )
+        rootStack.addArrangedSubview(makeIndentedRow(control: remoteRequireMarkerCheckbox))
+
+        remoteInputDevicePopup = NSPopUpButton()
+        remoteInputDevicePopup.target = self
+        remoteInputDevicePopup.action = #selector(remoteInputDevicePopupChanged)
+        remoteInputDevicePopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        remoteInputDevicePopup.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        refreshAudioDevicesButton = NSButton(title: "刷新设备", target: self, action: #selector(refreshAudioDevicesClicked))
+        refreshAudioDevicesButton.bezelStyle = .rounded
+        refreshAudioDevicesButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        refreshAudioDevicesButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        let remoteDevicePickerStack = NSStackView(views: [remoteInputDevicePopup, refreshAudioDevicesButton])
+        remoteDevicePickerStack.orientation = .horizontal
+        remoteDevicePickerStack.spacing = 8
+        remoteDevicePickerStack.alignment = .centerY
+        remoteDevicePickerStack.translatesAutoresizingMaskIntoConstraints = false
+        remoteDevicePickerStack.widthAnchor.constraint(equalToConstant: controlColumnWidth).isActive = true
+        rootStack.addArrangedSubview(makeRow(label: "目标输入设备:", control: remoteDevicePickerStack))
+
+        remoteInputDeviceField = NSTextField()
+        remoteInputDeviceField.placeholderString = ASRConfig.defaultRemoteInputDeviceUID
+        remoteInputDeviceField.delegate = self
+        rootStack.addArrangedSubview(makeRow(label: "设备 UID/名称:", control: remoteInputDeviceField))
+
+        remoteTailDrainField = NSTextField()
+        remoteTailDrainField.placeholderString = "\(ASRConfig.defaultRemoteTailDrainMs)"
+        remoteTailDrainField.widthAnchor.constraint(equalToConstant: 76).isActive = true
+        let tailDrainHint = NSTextField(labelWithString: "ms（松开后尾音缓冲，防蓝牙尾帧截断，范围 0-600）")
+        tailDrainHint.font = NSFont.systemFont(ofSize: 11.5)
+        tailDrainHint.textColor = .secondaryLabelColor
+        let tailDrainStack = NSStackView(views: [remoteTailDrainField, tailDrainHint])
+        tailDrainStack.orientation = .horizontal
+        tailDrainStack.spacing = 8
+        rootStack.addArrangedSubview(makeRow(label: "尾音缓冲:", control: tailDrainStack))
+
+        keyboardAvoidRemoteMicCheckbox = NSButton(
+            checkboxWithTitle: "本机键盘听写自动避开远程虚拟麦",
+            target: self,
+            action: #selector(remoteTriggerSettingsChanged)
+        )
+        rootStack.addArrangedSubview(makeIndentedRow(control: keyboardAvoidRemoteMicCheckbox))
+
+        let remoteHintLabel = makeWrappingLabel(fontSize: 11.5, color: .secondaryLabelColor)
+        remoteHintLabel.stringValue = "提示：推荐在 SayAll 中将语音键设为右 Option 并勾选合成标记；目标虚拟麦不可用时将报错而绝不回退本机麦。"
+        rootStack.addArrangedSubview(makeIndentedRow(control: remoteHintLabel))
     }
 
     private func makeSectionHeader(_ title: String) -> NSTextField {
@@ -589,8 +675,73 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
         holdThresholdField.stringValue = "\(cfg.holdThresholdMs)"
         baseTimeoutField.stringValue = String(format: "%.0f", cfg.requestTimeoutSeconds)
+
+        remoteTriggerEnabledCheckbox.state = cfg.remoteTriggerEnabled ? .on : .off
+        if let keyIdx = RemoteTriggerKey.allCases.firstIndex(of: cfg.remoteTriggerKey) {
+            remoteTriggerKeyPopup.selectItem(at: keyIdx)
+        }
+        remoteRequireMarkerCheckbox.state = cfg.remoteTriggerRequireSyntheticMarker ? .on : .off
+        let targetRemoteUID = cfg.normalizedRemoteInputDeviceUID
+        remoteInputDeviceField.stringValue = targetRemoteUID
+        reloadAudioDevicePopup(selecting: targetRemoteUID)
+        remoteTailDrainField.stringValue = "\(cfg.remoteTailDrainMs)"
+        keyboardAvoidRemoteMicCheckbox.state = cfg.keyboardAvoidRemoteInputDevice ? .on : .off
+
         updateCorruptedConfigBanner()
         updateSectionState()
+    }
+
+    private func reloadAudioDevicePopup(selecting identifier: String) {
+        let devices = AudioDeviceManager.listInputDevices()
+        remoteInputDevicePopup.removeAllItems()
+
+        let defaultUID = ASRConfig.defaultRemoteInputDeviceUID
+        let defaultAlias = ASRConfig.defaultRemoteInputDeviceAliasName
+        var hasDefaultVirtualMic = false
+
+        for dev in devices {
+            let trimmedUID = dev.uid.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedUID == defaultUID
+                || dev.name.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(defaultAlias) == .orderedSame {
+                hasDefaultVirtualMic = true
+            }
+            let defaultBadge = dev.isDefaultInput ? " [当前默认]" : ""
+            let title = trimmedUID.isEmpty
+                ? "\(dev.name)\(defaultBadge)"
+                : "\(dev.name) (\(trimmedUID))\(defaultBadge)"
+            remoteInputDevicePopup.addItem(withTitle: title)
+            remoteInputDevicePopup.lastItem?.representedObject = trimmedUID.isEmpty ? dev.name : trimmedUID
+        }
+
+        if !hasDefaultVirtualMic {
+            remoteInputDevicePopup.addItem(withTitle: "\(defaultAlias) (\(defaultUID) · 未连接)")
+            remoteInputDevicePopup.lastItem?.representedObject = defaultUID
+        }
+
+        remoteInputDevicePopup.menu?.addItem(NSMenuItem.separator())
+        remoteInputDevicePopup.addItem(withTitle: "自定义 UID / 名称（手动填写下方输入框）")
+        remoteInputDevicePopup.lastItem?.representedObject = Self.customRemoteDeviceSentinel
+
+        syncRemoteDevicePopupSelection(for: identifier)
+    }
+
+    private func syncRemoteDevicePopupSelection(for identifier: String) {
+        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            for item in remoteInputDevicePopup.itemArray {
+                if let rep = item.representedObject as? String,
+                   rep != Self.customRemoteDeviceSentinel,
+                   (rep == trimmed || rep.caseInsensitiveCompare(trimmed) == .orderedSame) {
+                    remoteInputDevicePopup.select(item)
+                    return
+                }
+            }
+        }
+        if let customItem = remoteInputDevicePopup.itemArray.first(where: {
+            ($0.representedObject as? String) == Self.customRemoteDeviceSentinel
+        }) {
+            remoteInputDevicePopup.select(customItem)
+        }
     }
 
     private func updateCorruptedConfigBanner() {
@@ -629,6 +780,18 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         let providerRaw = (providerPopup.selectedItem?.representedObject as? String) ?? ASRHubProvider.auto.rawValue
         let provider = ASRHubProvider(rawValue: providerRaw) ?? .auto
 
+        let remoteEnabled = (remoteTriggerEnabledCheckbox.state == .on)
+        let remoteKeyRaw = (remoteTriggerKeyPopup.selectedItem?.representedObject as? String)
+            ?? ASRConfig.defaultRemoteTriggerKey.rawValue
+        let remoteKey = RemoteTriggerKey(rawValue: remoteKeyRaw) ?? ASRConfig.defaultRemoteTriggerKey
+        let remoteRequireMarker = (remoteKey == .f13) ? true : (remoteRequireMarkerCheckbox.state == .on)
+        let remoteUIDRaw = remoteInputDeviceField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let remoteUID = remoteUIDRaw.isEmpty ? ASRConfig.defaultRemoteInputDeviceUID : remoteUIDRaw
+        let rawTailDrain = Int(remoteTailDrainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+            ?? ASRConfig.defaultRemoteTailDrainMs
+        let tailDrainMs = min(max(rawTailDrain, 0), 600)
+        let keyboardAvoidRemote = (keyboardAvoidRemoteMicCheckbox.state == .on)
+
         return ASRConfigSnapshot(
             operatingMode: base.operatingMode,
             backendType: backendType,
@@ -647,7 +810,14 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             livePreviewEnabled: base.livePreviewEnabled,
             holdThresholdMs: holdMs,
             requestTimeoutSeconds: baseTimeout,
-            isRawF5PassThrough: base.isRawF5PassThrough
+            isRawF5PassThrough: base.isRawF5PassThrough,
+            remoteTriggerEnabled: remoteEnabled,
+            remoteTriggerKey: remoteKey,
+            remoteTriggerRequireSyntheticMarker: remoteRequireMarker,
+            remoteTriggerEventUserData: base.remoteTriggerEventUserData,
+            remoteInputDeviceUID: remoteUID,
+            remoteTailDrainMs: tailDrainMs,
+            keyboardAvoidRemoteInputDevice: keyboardAvoidRemote
         )
     }
 
@@ -680,6 +850,34 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         llmSourceSegment.alphaValue = llmAlpha
         serverLLMContainer.alphaValue = llmAlpha
         clientLLMContainer.alphaValue = llmAlpha
+
+        let remoteOn = (remoteTriggerEnabledCheckbox.state == .on)
+        let avoidOn = (keyboardAvoidRemoteMicCheckbox.state == .on)
+        let selectedRemoteKeyRaw = (remoteTriggerKeyPopup.selectedItem?.representedObject as? String)
+            ?? ASRConfig.defaultRemoteTriggerKey.rawValue
+        let selectedRemoteKey = RemoteTriggerKey(rawValue: selectedRemoteKeyRaw) ?? ASRConfig.defaultRemoteTriggerKey
+        let isF13Selected = (selectedRemoteKey == .f13)
+        if isF13Selected {
+            remoteRequireMarkerCheckbox.state = .on
+            remoteRequireMarkerCheckbox.isEnabled = false
+            remoteRequireMarkerCheckbox.title = "仅拦截 SayAll 合成事件标记 (0x5849414F，选择 F13 时强制开启以保护本机麦克风键)"
+            remoteRequireMarkerCheckbox.toolTip = "F13 与本机物理麦克风键 HID 重映射共用键码，选择 F13 时强制校验 SayAll 合成标记以防止劫持本机听写。"
+        } else {
+            remoteRequireMarkerCheckbox.isEnabled = true
+            remoteRequireMarkerCheckbox.title = "仅拦截 SayAll 合成事件标记 (0x5849414F，本机物理键盘原样放行)"
+            remoteRequireMarkerCheckbox.toolTip = nil
+        }
+
+        let remoteAlpha: CGFloat = remoteOn ? 1.0 : 0.65
+        let deviceAlpha: CGFloat = (remoteOn || avoidOn) ? 1.0 : 0.65
+        remoteTriggerKeyPopup.alphaValue = remoteAlpha
+        remoteRequireMarkerCheckbox.alphaValue = remoteAlpha
+        remoteInputDevicePopup.alphaValue = deviceAlpha
+        refreshAudioDevicesButton.alphaValue = deviceAlpha
+        remoteInputDeviceField.alphaValue = deviceAlpha
+        remoteTailDrainField.alphaValue = remoteAlpha
+        // 本机键盘避开虚拟麦独立于远程触发开关，始终保持常亮可配置
+        keyboardAvoidRemoteMicCheckbox.alphaValue = 1.0
     }
 
     private func refreshASRHubStatusAndLLMConfig(forceOverwriteFields: Bool) {
@@ -926,6 +1124,8 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             llmLiveStatusLabel.stringValue = "asr-hub 地址已变更，结束编辑或点击刷新以读取服务端 LLM 配置"
         } else if field === serverLLMBaseURLField || field === serverLLMModelField || field === serverLLMAPIKeyField {
             didUserEditServerLLMFields = true
+        } else if field === remoteInputDeviceField {
+            syncRemoteDevicePopupSelection(for: remoteInputDeviceField.stringValue)
         }
     }
 
@@ -962,6 +1162,23 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
     @objc private func serverLLMFieldEdited() {
         didUserEditServerLLMFields = true
+    }
+
+    @objc private func remoteTriggerSettingsChanged() {
+        updateSectionState()
+    }
+
+    @objc private func remoteInputDevicePopupChanged() {
+        guard let rep = remoteInputDevicePopup.selectedItem?.representedObject as? String,
+              rep != Self.customRemoteDeviceSentinel else {
+            return
+        }
+        remoteInputDeviceField.stringValue = rep
+    }
+
+    @objc private func refreshAudioDevicesClicked() {
+        let current = remoteInputDeviceField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        reloadAudioDevicePopup(selecting: current.isEmpty ? ASRConfig.defaultRemoteInputDeviceUID : current)
     }
 
     @objc private func testASRHubHealthClicked() {
@@ -1063,6 +1280,15 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         openAIModelField.stringValue = ASRConfig.defaultOpenAIModel
         holdThresholdField.stringValue = "\(ASRConfig.defaultHoldThresholdMs)"
         baseTimeoutField.stringValue = String(format: "%.0f", ASRConfig.defaultRequestTimeoutSeconds)
+        remoteTriggerEnabledCheckbox.state = ASRConfig.defaultRemoteTriggerEnabled ? .on : .off
+        if let keyIdx = RemoteTriggerKey.allCases.firstIndex(of: ASRConfig.defaultRemoteTriggerKey) {
+            remoteTriggerKeyPopup.selectItem(at: keyIdx)
+        }
+        remoteRequireMarkerCheckbox.state = ASRConfig.defaultRemoteTriggerRequireSyntheticMarker ? .on : .off
+        remoteInputDeviceField.stringValue = ASRConfig.defaultRemoteInputDeviceUID
+        reloadAudioDevicePopup(selecting: ASRConfig.defaultRemoteInputDeviceUID)
+        remoteTailDrainField.stringValue = "\(ASRConfig.defaultRemoteTailDrainMs)"
+        keyboardAvoidRemoteMicCheckbox.state = ASRConfig.defaultKeyboardAvoidRemoteInputDevice ? .on : .off
         errorLabel.stringValue = ""
         let hint = "已填充默认参数（未清除 API Key），点击保存生效"
         healthStatusLabel.stringValue = hint
@@ -1158,6 +1384,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             return
         }
 
+        KeyInterceptor.shared.syncFromConfig()
         loadedSnapshot = ASRConfig.shared.snapshot()
         updateCorruptedConfigBanner()
         errorLabel.stringValue = ""
