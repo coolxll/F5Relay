@@ -2,6 +2,7 @@ import Foundation
 import Cocoa
 import AVFoundation
 import ApplicationServices
+import QuartzCore
 
 struct TargetFocusContext {
     let appPID: pid_t
@@ -64,7 +65,102 @@ enum DictationState: Equatable {
 enum DictationTriggerSource: Equatable {
     case keyboard
     case remoteMic
+    case externalPlugin(pluginID: String)
+
+    var isExternalPlugin: Bool {
+        if case .externalPlugin = self { return true }
+        return false
+    }
+
+    var externalPluginID: String? {
+        if case .externalPlugin(let pluginID) = self { return pluginID }
+        return nil
+    }
 }
+
+/// 纯内存、可单元测试的外部插件直连 16kHz Mono PCM16 音频缓冲与 100ms 流式切片器
+struct ExternalAudioStreamBuffer {
+    /// 与 AudioRecorder 一致：305 秒 @ 16kHz 16-bit mono (~9.76 MB) 安全内存上限
+    static let maxPCMBytes: Int = 305 * 16_000 * 2
+    /// 与 AudioRecorder 一致：100ms 实时流式推送切片 (3200 bytes)
+    static let streamChunkBytes: Int = 3_200
+    /// HUD 波形刷新节流间隔 (~30fps)
+    static let levelDispatchIntervalSec: CFTimeInterval = 0.033
+
+    private(set) var pcmBuffer = Data()
+    private(set) var pendingStreamBuffer = Data()
+    private(set) var smoothedLevel: Float = 0
+    private(set) var lastLevelDispatchTime: CFTimeInterval = 0
+
+    var pcmByteCount: Int {
+        pcmBuffer.count
+    }
+
+    mutating func reset() {
+        pcmBuffer.removeAll(keepingCapacity: false)
+        pendingStreamBuffer.removeAll(keepingCapacity: false)
+        smoothedLevel = 0
+        lastLevelDispatchTime = 0
+    }
+
+    /// 追加 16kHz 16-bit mono PCM 数据并按 3200 字节产出实时流式切片与节流平滑音量
+    mutating func append(
+        _ pcm16kMono: Data,
+        level: Float,
+        now: CFTimeInterval
+    ) -> (streamChunks: [Data], levelToDispatch: Float?) {
+        var streamChunks: [Data] = []
+        if !pcm16kMono.isEmpty {
+            let remainingCapacity = max(0, Self.maxPCMBytes - pcmBuffer.count)
+            if remainingCapacity > 0 {
+                let toAppend = pcm16kMono.count <= remainingCapacity
+                    ? pcm16kMono
+                    : pcm16kMono.prefix(remainingCapacity)
+                pcmBuffer.append(toAppend)
+                pendingStreamBuffer.append(toAppend)
+
+                while pendingStreamBuffer.count >= Self.streamChunkBytes {
+                    let chunk = Data(pendingStreamBuffer.prefix(Self.streamChunkBytes))
+                    pendingStreamBuffer.removeFirst(Self.streamChunkBytes)
+                    streamChunks.append(chunk)
+                }
+            }
+        }
+
+        let clampedLevel = min(max(level, 0.0), 1.0)
+        let alpha: Float = clampedLevel > smoothedLevel ? 0.55 : 0.25
+        smoothedLevel = smoothedLevel * (1.0 - alpha) + clampedLevel * alpha
+
+        var levelToDispatch: Float? = nil
+        if lastLevelDispatchTime == 0 || (now - lastLevelDispatchTime) >= Self.levelDispatchIntervalSec {
+            lastLevelDispatchTime = now
+            levelToDispatch = smoothedLevel
+        }
+
+        return (streamChunks, levelToDispatch)
+    }
+
+    mutating func drainPendingStreamTail() -> Data? {
+        guard !pendingStreamBuffer.isEmpty else { return nil }
+        let tail = pendingStreamBuffer
+        pendingStreamBuffer.removeAll(keepingCapacity: false)
+        return tail
+    }
+
+    func buildRecordingResult(sampleRate: Int = 16_000) -> AudioRecordingResult {
+        let safeRate = max(sampleRate, 1)
+        let pcmCopy = pcmBuffer
+        let wavData = AudioRecorder.makeWAVData(fromPCM16: pcmCopy, sampleRate: safeRate, channels: 1)
+        let durationSec = Double(pcmCopy.count) / Double(safeRate * 2)
+        return AudioRecordingResult(
+            wavData: wavData,
+            pcmByteCount: pcmCopy.count,
+            durationSeconds: durationSec
+        )
+    }
+}
+
+typealias DirectBLEAudioBuffer = ExternalAudioStreamBuffer
 
 enum RemotePTTReleaseDecision: Equatable {
     case ignore
@@ -132,6 +228,14 @@ final class DictationController {
     var onStateChanged: ((DictationState) -> Void)?
     var onTranscriptUpdated: (() -> Void)?
     var onPermissionChanged: (() -> Void)?
+    /// 本地主动取消/停止或拒绝外部插件语音流时通过插件注册中心通知对应插件停止推流（可于单测注入替身）
+    var stopExternalStreamHandler: (_ pluginID: String, _ reason: String) -> Void = { pluginID, reason in
+        F5RelayPluginRegistry.shared.stopActiveStream(pluginID: pluginID, reason: reason)
+    }
+
+    var currentTriggerSource: DictationTriggerSource? {
+        activeTriggerSource
+    }
 
     private var activeSessionID: UUID?
     private var activeTriggerSource: DictationTriggerSource?
@@ -149,6 +253,15 @@ final class DictationController {
     private var streamingFailedDuringRecording: Bool = false
     private var pendingFallbackRecording: AudioRecordingResult?
 
+    // 外部输入插件直连纯内存 PCM 缓冲与锁（无 AVAudioEngine / CoreAudio 依赖）
+    private let externalAudioLock = NSLock()
+    private var externalAcceptingSessionID: UUID?
+    private var externalAcceptingPluginID: String?
+    private var externalStreamingSession: ASRStreamingSession?
+    private var externalAudioBuffer = ExternalAudioStreamBuffer()
+    private var externalAudioSampleRate: Int = 16_000
+    private var externalAudioDeviceName: String = "外部插件"
+
     private init() {}
 
     func handleTriggerKeyDown(uptime: TimeInterval) {
@@ -159,7 +272,7 @@ final class DictationController {
             startRecordingSession(handsFreeInitially: false, pressUptime: uptime, source: .keyboard)
         case .recordingHandsFree:
             guard activeTriggerSource == .keyboard || activeTriggerSource == nil else {
-                KeyInterceptor.shared.log("[DictationController] 当前为远程麦会话，忽略本机键盘触发")
+                KeyInterceptor.shared.log("[DictationController] 当前为远程/蓝牙会话 (\(String(describing: activeTriggerSource)))，忽略本机键盘触发")
                 return
             }
             KeyInterceptor.shared.log("[DictationController] 免提模式下再次按键，结束录音并开始识别")
@@ -266,8 +379,279 @@ final class DictationController {
         assert(Thread.isMainThread)
         guard state.isActive else { return }
 
-        KeyInterceptor.shared.log("[DictationController] 收到 Esc 取消指令 (原状态: \(state), source=\(String(describing: activeTriggerSource)), draining=\(isDrainingRemoteTail))")
+        KeyInterceptor.shared.log("[DictationController] 收到 Esc/取消指令 (原状态: \(state), source=\(String(describing: activeTriggerSource)), draining=\(isDrainingRemoteTail))")
         cancelActiveSession(showCancelledToast: true)
+    }
+
+    // MARK: - 外部输入插件直连音频入口（零虚拟声卡、零 CoreAudio）
+
+    func handleExternalAudioStreamStart(pluginID: String, deviceName: String, sampleRate: Int) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.handleExternalAudioStreamStart(pluginID: pluginID, deviceName: deviceName, sampleRate: sampleRate)
+            }
+            return
+        }
+
+        let cfg = ASRConfig.shared.snapshot()
+        let registeredPlugin = F5RelayPluginRegistry.shared.plugin(id: pluginID)
+        let isPluginAllowed = registeredPlugin?.isActive ?? true
+        guard KeyInterceptor.shared.isEnabled,
+              isPluginAllowed,
+              cfg.operatingMode == .asr else {
+            KeyInterceptor.shared.log(
+                "[DictationController] 总开关未开启、插件未激活或当前非在线听写模式 (plugin=\(pluginID), enabled=\(KeyInterceptor.shared.isEnabled), pluginActive=\(isPluginAllowed), mode=\(cfg.operatingMode.rawValue))，拒绝并关闭外部语音流"
+            )
+            stopExternalStreamHandler(pluginID, "rejected_disabled_or_mode")
+            return
+        }
+
+        let incomingSource = DictationTriggerSource.externalPlugin(pluginID: pluginID)
+        guard RemotePTTPolicy.canStartSession(
+            currentState: state,
+            activeSource: activeTriggerSource,
+            incomingSource: incomingSource
+        ) else {
+            KeyInterceptor.shared.log(
+                "[DictationController] 当前已有活跃会话 (state=\(state), source=\(String(describing: activeTriggerSource)))，拒绝并关闭外部插件语音流 (\(pluginID))"
+            )
+            stopExternalStreamHandler(pluginID, "rejected_busy")
+            return
+        }
+
+        let sessionID = UUID()
+        let startDate = Date()
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayDeviceName = trimmedName.isEmpty ? "外部设备" : trimmedName
+        let normalizedSampleRate = (sampleRate > 0) ? sampleRate : 16_000
+
+        clearActiveSessionState()
+        resetStreamingState(cancelSession: true)
+
+        activeSessionID = sessionID
+        activeTriggerSource = incomingSource
+        activeTargetFocus = TargetFocusContext.captureCurrent()
+        activeSessionConfig = cfg
+        pressStartUptime = nowUptime
+        recordingStartDate = startDate
+        externalAudioSampleRate = normalizedSampleRate
+        externalAudioDeviceName = displayDeviceName
+        state = .recordingPendingHold
+
+        let stream = startLiveStreamingSessionIfSupported(config: cfg, sessionID: sessionID)
+
+        externalAudioLock.lock()
+        externalAudioBuffer.reset()
+        externalAcceptingSessionID = sessionID
+        externalAcceptingPluginID = pluginID
+        externalStreamingSession = stream
+        externalAudioLock.unlock()
+
+        KeyInterceptor.shared.log(
+            "[DictationController] 启动外部插件直连听写: plugin=\(pluginID), device=\(displayDeviceName), sampleRate=\(normalizedSampleRate)Hz (零虚拟声卡)"
+        )
+
+        playFeedbackSound(named: "Tink")
+        hud.showRecording(
+            handsFree: false,
+            startDate: startDate,
+            sourceBadge: displayDeviceName
+        )
+        scheduleMaxDurationTimer(for: sessionID)
+    }
+
+    func handleExternalAudioPCMChunk(pluginID: String, pcm16kMono: Data, level: Float) {
+        let now = CACurrentMediaTime()
+        var sessionIDToUpdate: UUID? = nil
+        var streamToFeed: ASRStreamingSession? = nil
+        var chunksToSend: [Data] = []
+        var levelToDispatch: Float? = nil
+
+        externalAudioLock.lock()
+        if let activeID = externalAcceptingSessionID, externalAcceptingPluginID == pluginID {
+            sessionIDToUpdate = activeID
+            streamToFeed = externalStreamingSession
+            let output = externalAudioBuffer.append(pcm16kMono, level: level, now: now)
+            chunksToSend = output.streamChunks
+            levelToDispatch = output.levelToDispatch
+        }
+        externalAudioLock.unlock()
+
+        guard let sessionID = sessionIDToUpdate else { return }
+
+        if let stream = streamToFeed, !chunksToSend.isEmpty {
+            for chunk in chunksToSend {
+                stream.sendPCM(chunk)
+            }
+        }
+
+        if let dispatchLevel = levelToDispatch {
+            let applyHUDLevel = { [weak self] in
+                guard let self = self,
+                      self.activeSessionID == sessionID,
+                      self.activeTriggerSource == .externalPlugin(pluginID: pluginID),
+                      self.state == .recordingPendingHold || self.state == .recordingHandsFree else {
+                    return
+                }
+                self.hud.updateLevel(dispatchLevel)
+            }
+            if Thread.isMainThread {
+                applyHUDLevel()
+            } else {
+                DispatchQueue.main.async(execute: applyHUDLevel)
+            }
+        }
+    }
+
+    func handleExternalAudioStreamStop(pluginID: String, reason: UInt8) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.handleExternalAudioStreamStop(pluginID: pluginID, reason: reason)
+            }
+            return
+        }
+
+        guard activeTriggerSource == .externalPlugin(pluginID: pluginID),
+              state == .recordingPendingHold || state == .recordingHandsFree else {
+            return
+        }
+
+        KeyInterceptor.shared.log(
+            "[DictationController] 外部插件语音流结束 (plugin=\(pluginID), reason=0x\(String(reason, radix: 16)))"
+        )
+        finishExternalAudioSession(
+            stopUptime: ProcessInfo.processInfo.systemUptime,
+            preserveOnDisconnect: false,
+            requestRemoteStop: false
+        )
+    }
+
+    func handleExternalAudioStreamError(pluginID: String, message: String) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.handleExternalAudioStreamError(pluginID: pluginID, message: message)
+            }
+            return
+        }
+
+        guard activeTriggerSource == .externalPlugin(pluginID: pluginID),
+              state == .recordingPendingHold || state == .recordingHandsFree else {
+            return
+        }
+
+        externalAudioLock.lock()
+        let capturedBytes = externalAudioBuffer.pcmByteCount
+        externalAudioLock.unlock()
+
+        if capturedBytes >= Self.minEffectivePCMBytes {
+            KeyInterceptor.shared.log(
+                "[DictationController] 外部插件语音流中断 (plugin=\(pluginID), \(message))，但已采集 \(capturedBytes) 字节，保留音频继续转写"
+            )
+            finishExternalAudioSession(
+                stopUptime: ProcessInfo.processInfo.systemUptime,
+                preserveOnDisconnect: true,
+                requestRemoteStop: false
+            )
+        } else {
+            KeyInterceptor.shared.log(
+                "[DictationController] 外部插件语音流异常且无足够音频 (plugin=\(pluginID), \(capturedBytes) bytes): \(message)"
+            )
+            cancelActiveSession(showCancelledToast: false)
+            hud.showToast(style: .error, title: message, subtitle: nil, duration: 2.2)
+        }
+    }
+
+    private func finishExternalAudioSession(
+        stopUptime: TimeInterval,
+        preserveOnDisconnect: Bool,
+        requestRemoteStop: Bool
+    ) {
+        assert(Thread.isMainThread)
+        guard let sessionID = activeSessionID,
+              let pluginID = activeTriggerSource?.externalPluginID,
+              state == .recordingPendingHold || state == .recordingHandsFree else {
+            return
+        }
+
+        invalidateMaxDurationTimer()
+        cancelPendingTailDrain()
+
+        if requestRemoteStop {
+            stopExternalStreamHandler(pluginID, "host_local_stop")
+        }
+
+        let cfg = activeSessionConfig ?? ASRConfig.shared.snapshot()
+        let sampleRate = externalAudioSampleRate
+        let elapsedSec = max(0, stopUptime - pressStartUptime)
+
+        var streamTail: Data? = nil
+        var recording = AudioRecordingResult(wavData: Data(), pcmByteCount: 0, durationSeconds: 0)
+        externalAudioLock.lock()
+        if externalAcceptingSessionID == sessionID {
+            externalAcceptingSessionID = nil
+            externalAcceptingPluginID = nil
+            externalStreamingSession = nil
+            streamTail = externalAudioBuffer.drainPendingStreamTail()
+            recording = externalAudioBuffer.buildRecordingResult(sampleRate: sampleRate)
+            externalAudioBuffer.reset()
+        }
+        externalAudioLock.unlock()
+
+        let effectiveDurationSec = max(elapsedSec, recording.durationSeconds)
+        if !preserveOnDisconnect && effectiveDurationSec < Self.minRecordingDurationSec {
+            KeyInterceptor.shared.log(
+                "[DictationController] 外部插件录音时长过短 (elapsed=\(String(format: "%.2f", elapsedSec))s, audio=\(String(format: "%.2f", recording.durationSeconds))s)，已丢弃"
+            )
+            clearActiveSessionState()
+            resetStreamingState(cancelSession: true)
+            state = .idle
+            hud.showToast(style: .warning, title: "录音过短", subtitle: nil, duration: 1.4)
+            return
+        }
+
+        if recording.pcmByteCount < Self.minEffectivePCMBytes {
+            KeyInterceptor.shared.log(
+                "[DictationController] 外部插件有效 PCM 字节不足 (pcmBytes=\(recording.pcmByteCount), elapsed=\(String(format: "%.2f", elapsedSec))s)"
+            )
+            clearActiveSessionState()
+            resetStreamingState(cancelSession: true)
+            state = .idle
+            let msg = elapsedSec < 0.5 ? "录音过短" : "未采集到有效语音音频"
+            hud.showToast(style: .warning, title: msg, subtitle: nil, duration: 1.6)
+            return
+        }
+
+        let expectedTargetFocus = activeTargetFocus
+        playFeedbackSound(named: "Pop")
+
+        state = .transcribing
+        let initialPreview = latestLivePreviewText.isEmpty ? nil : latestLivePreviewText
+        hud.showTranscribing(
+            providerLabel: activeStreamingProvider ?? cfg.hudProviderLabel,
+            polish: cfg.shouldUseServerSideLLMPolish,
+            previewText: initialPreview
+        )
+
+        pendingFallbackRecording = recording
+
+        if let stream = activeStreamingSession, !streamingFailedDuringRecording {
+            if let tail = streamTail, !tail.isEmpty {
+                stream.sendPCM(tail)
+            }
+            KeyInterceptor.shared.log(
+                "[DictationController] 外部插件录音结束: plugin=\(pluginID), device=\(externalAudioDeviceName), 音频 \(String(format: "%.2f", recording.durationSeconds))s, WAV \(recording.wavData.count) bytes, 发送流式 finish 至 \(cfg.logSafeTargetDescription)"
+            )
+            stream.finish(durationSeconds: recording.durationSeconds)
+        } else {
+            pendingFallbackRecording = nil
+            runHTTPTranscription(
+                recording: recording,
+                config: cfg,
+                sessionID: sessionID,
+                expectedTargetFocus: expectedTargetFocus
+            )
+        }
     }
 
     /// 供状态栏菜单“测试触发”使用：空闲时直接进入免提录音，录音中则停止并识别
@@ -290,12 +674,18 @@ final class DictationController {
     func cancelActiveSession(showCancelledToast: Bool) {
         assert(Thread.isMainThread)
         let wasActive = state.isActive
+        let previousSource = activeTriggerSource
 
+        clearExternalAudioState()
         clearActiveSessionState()
         activeASRTask?.cancel()
         activeASRTask = nil
         resetStreamingState(cancelSession: true)
-        audioRecorder.cancelRecording()
+        if let pluginID = previousSource?.externalPluginID {
+            stopExternalStreamHandler(pluginID, "host_cancelled")
+        } else {
+            audioRecorder.cancelRecording()
+        }
         state = .idle
 
         if showCancelledToast && wasActive {
@@ -303,6 +693,15 @@ final class DictationController {
         } else {
             hud.hideImmediately()
         }
+    }
+
+    private func clearExternalAudioState() {
+        externalAudioLock.lock()
+        externalAcceptingSessionID = nil
+        externalAcceptingPluginID = nil
+        externalStreamingSession = nil
+        externalAudioBuffer.reset()
+        externalAudioLock.unlock()
     }
 
     private func startRecordingSession(
@@ -366,6 +765,8 @@ final class DictationController {
         case .keyboard:
             inputSelection = .systemDefault(avoidingIdentifiers: cfg.keyboardAvoidedDeviceIdentifiers)
             hudSourceBadge = nil
+        case .externalPlugin:
+            return
         }
 
         clearActiveSessionState()
@@ -383,100 +784,7 @@ final class DictationController {
         hud.showRecording(handsFree: effectiveHandsFree, startDate: startDate, sourceBadge: hudSourceBadge)
         scheduleMaxDurationTimer(for: sessionID)
 
-        if cfg.supportsLiveStreaming, let stream = ASRStreamingSession(config: cfg) {
-            activeStreamingSession = stream
-
-            stream.onReady = { [weak self] provider in
-                guard let self = self, self.activeSessionID == sessionID else { return }
-                if !provider.isEmpty {
-                    self.activeStreamingProvider = provider
-                }
-                KeyInterceptor.shared.log("[DictationController] 实时字幕会话就绪: provider=\(provider)")
-            }
-
-            stream.onPartial = { [weak self] text, provider in
-                guard let self = self, self.activeSessionID == sessionID else { return }
-                if let provider = provider, !provider.isEmpty {
-                    self.activeStreamingProvider = provider
-                }
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return }
-                self.latestLivePreviewText = trimmed
-                if self.state == .recordingPendingHold || self.state == .recordingHandsFree {
-                    let isHandsFree = (self.state == .recordingHandsFree)
-                    self.hud.updateLiveTranscript(
-                        trimmed,
-                        providerLabel: self.activeStreamingProvider ?? cfg.hudProviderLabel,
-                        handsFree: isHandsFree
-                    )
-                }
-            }
-
-            stream.onPolishing = { [weak self] rawText, provider in
-                guard let self = self, self.activeSessionID == sessionID else { return }
-                if let provider = provider, !provider.isEmpty {
-                    self.activeStreamingProvider = provider
-                }
-                let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    self.latestLivePreviewText = trimmed
-                }
-                if self.state == .transcribing {
-                    let preview = self.latestLivePreviewText.isEmpty ? nil : self.latestLivePreviewText
-                    self.hud.showPolishing(modelLabel: "asr-hub 服务端", previewText: preview)
-                }
-            }
-
-            stream.onFinal = { [weak self] transcription in
-                guard let self = self, self.activeSessionID == sessionID, self.state == .transcribing else { return }
-                let expectedFocus = self.activeTargetFocus
-                self.activeStreamingSession = nil
-                self.pendingFallbackRecording = nil
-                self.handleASRResult(
-                    .success(transcription),
-                    config: cfg,
-                    sessionID: sessionID,
-                    expectedTargetFocus: expectedFocus
-                )
-            }
-
-            stream.onFailure = { [weak self] error in
-                guard let self = self, self.activeSessionID == sessionID else { return }
-                if case .cancelled = error { return }
-                self.activeStreamingSession = nil
-
-                if self.state == .recordingPendingHold || self.state == .recordingHandsFree {
-                    self.streamingFailedDuringRecording = true
-                    KeyInterceptor.shared.log(
-                        "[DictationController] 实时字幕连接在录音中异常 (\(error.localizedDescription))，已保持录音并将于停录后无缝回退 HTTP"
-                    )
-                    return
-                }
-
-                if self.state == .transcribing {
-                    if let fallbackRecording = self.pendingFallbackRecording {
-                        self.pendingFallbackRecording = nil
-                        let expectedFocus = self.activeTargetFocus
-                        KeyInterceptor.shared.log(
-                            "[DictationController] 流式转写失败 (\(error.localizedDescription))，自动无缝回退 HTTP 转写"
-                        )
-                        self.runHTTPTranscription(
-                            recording: fallbackRecording,
-                            config: cfg,
-                            sessionID: sessionID,
-                            expectedTargetFocus: expectedFocus
-                        )
-                    } else {
-                        self.streamingFailedDuringRecording = true
-                        KeyInterceptor.shared.log(
-                            "[DictationController] 实时字幕在停录收尾瞬间中断 (\(error.localizedDescription))，音频收齐后将自动回退 HTTP"
-                        )
-                    }
-                }
-            }
-
-            stream.start()
-        }
+        _ = startLiveStreamingSessionIfSupported(config: cfg, sessionID: sessionID)
 
         let onPCMChunk: ((Data) -> Void)? = activeStreamingSession.map { stream in
             return { [weak stream] chunk in
@@ -509,7 +817,120 @@ final class DictationController {
         )
     }
 
+    private func startLiveStreamingSessionIfSupported(
+        config cfg: ASRConfigSnapshot,
+        sessionID: UUID
+    ) -> ASRStreamingSession? {
+        guard cfg.supportsLiveStreaming, let stream = ASRStreamingSession(config: cfg) else {
+            return nil
+        }
+
+        activeStreamingSession = stream
+
+        stream.onReady = { [weak self] provider in
+            guard let self = self, self.activeSessionID == sessionID else { return }
+            if !provider.isEmpty {
+                self.activeStreamingProvider = provider
+            }
+            KeyInterceptor.shared.log("[DictationController] 实时字幕会话就绪: provider=\(provider)")
+        }
+
+        stream.onPartial = { [weak self] text, provider in
+            guard let self = self, self.activeSessionID == sessionID else { return }
+            if let provider = provider, !provider.isEmpty {
+                self.activeStreamingProvider = provider
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            self.latestLivePreviewText = trimmed
+            if self.state == .recordingPendingHold || self.state == .recordingHandsFree {
+                let isHandsFree = (self.state == .recordingHandsFree)
+                self.hud.updateLiveTranscript(
+                    trimmed,
+                    providerLabel: self.activeStreamingProvider ?? cfg.hudProviderLabel,
+                    handsFree: isHandsFree
+                )
+            }
+        }
+
+        stream.onPolishing = { [weak self] rawText, provider in
+            guard let self = self, self.activeSessionID == sessionID else { return }
+            if let provider = provider, !provider.isEmpty {
+                self.activeStreamingProvider = provider
+            }
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                self.latestLivePreviewText = trimmed
+            }
+            if self.state == .transcribing {
+                let preview = self.latestLivePreviewText.isEmpty ? nil : self.latestLivePreviewText
+                self.hud.showPolishing(modelLabel: "asr-hub 服务端", previewText: preview)
+            }
+        }
+
+        stream.onFinal = { [weak self] transcription in
+            guard let self = self, self.activeSessionID == sessionID, self.state == .transcribing else { return }
+            let expectedFocus = self.activeTargetFocus
+            self.activeStreamingSession = nil
+            self.pendingFallbackRecording = nil
+            self.handleASRResult(
+                .success(transcription),
+                config: cfg,
+                sessionID: sessionID,
+                expectedTargetFocus: expectedFocus
+            )
+        }
+
+        stream.onFailure = { [weak self] error in
+            guard let self = self, self.activeSessionID == sessionID else { return }
+            if case .cancelled = error { return }
+            self.activeStreamingSession = nil
+            self.externalAudioLock.lock()
+            if self.externalAcceptingSessionID == sessionID {
+                self.externalStreamingSession = nil
+            }
+            self.externalAudioLock.unlock()
+
+            if self.state == .recordingPendingHold || self.state == .recordingHandsFree {
+                self.streamingFailedDuringRecording = true
+                KeyInterceptor.shared.log(
+                    "[DictationController] 实时字幕连接在录音中异常 (\(error.localizedDescription))，已保持录音并将于停录后无缝回退 HTTP"
+                )
+                return
+            }
+
+            if self.state == .transcribing {
+                if let fallbackRecording = self.pendingFallbackRecording {
+                    self.pendingFallbackRecording = nil
+                    let expectedFocus = self.activeTargetFocus
+                    KeyInterceptor.shared.log(
+                        "[DictationController] 流式转写失败 (\(error.localizedDescription))，自动无缝回退 HTTP 转写"
+                    )
+                    self.runHTTPTranscription(
+                        recording: fallbackRecording,
+                        config: cfg,
+                        sessionID: sessionID,
+                        expectedTargetFocus: expectedFocus
+                    )
+                } else {
+                    self.streamingFailedDuringRecording = true
+                    KeyInterceptor.shared.log(
+                        "[DictationController] 实时字幕在停录收尾瞬间中断 (\(error.localizedDescription))，音频收齐后将自动回退 HTTP"
+                    )
+                }
+            }
+        }
+
+        stream.start()
+        return stream
+    }
+
     private func stopAndTranscribe(stopUptime: TimeInterval, measuredHoldDurationSec: TimeInterval? = nil) {
+        if activeTriggerSource?.isExternalPlugin == true {
+            finishExternalAudioSession(stopUptime: stopUptime, preserveOnDisconnect: false, requestRemoteStop: true)
+            return
+        }
+
         guard let sessionID = activeSessionID,
               state == .recordingPendingHold || state == .recordingHandsFree else {
             return

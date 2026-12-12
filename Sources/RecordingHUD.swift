@@ -141,7 +141,7 @@ final class RecordingHUD {
 
     private let pillHeight: CGFloat = 42
     private let minPillWidth: CGFloat = 190
-    private let maxPillWidth: CGFloat = 460
+    private let maxPillWidth: CGFloat = 520
     private let maxLivePillWidth: CGFloat = 560
     private let maxLiveContentWidth: CGFloat = 528
     private let horizontalPadding: CGFloat = 16
@@ -473,6 +473,10 @@ final class RecordingHUD {
     func updateAudioLevel(_ level: Float) {
         guard !waveformView.isHidden else { return }
         waveformView.update(level: level)
+    }
+
+    func updateLevel(_ level: Float) {
+        updateAudioLevel(level)
     }
 
     func showTranscribing(providerLabel: String, polish: Bool, previewText: String? = nil) {

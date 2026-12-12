@@ -23,5 +23,13 @@
   "remoteTriggerKey": "rightOption",
   "remoteTriggerRequireSyntheticMarker": true,
   "requestTimeoutSeconds": 35,
-  "soundFeedbackEnabled": true
+  "soundFeedbackEnabled": true,
+  "xiaomiBackAction": "deleteBackward",
+  "xiaomiDirectBLEEnabled": false,
+  "xiaomiHomeAction": "showDesktop",
+  "xiaomiMenuAction": "rightClick",
+  "xiaomiPowerAction": "escape",
+  "xiaomiRemoteKeyMappingEnabled": true,
+  "xiaomiRemotePeripheralUUID": "",
+  "xiaomiTVAction": "appSwitcher"
 }

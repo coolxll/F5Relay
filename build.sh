@@ -7,10 +7,23 @@ APP_NAME="F5Relay"
 BUNDLE_NAME="${APP_NAME}.app"
 TARGET_DIR="/Applications"
 BUILD_ONLY=0
+WITHOUT_XIAOMI_PLUGIN=0
 
-if [ "${1:-}" = "--build-only" ]; then
-    BUILD_ONLY=1
-fi
+for arg in "$@"; do
+    case "$arg" in
+        --build-only)
+            BUILD_ONLY=1
+            ;;
+        --without-xiaomi-plugin)
+            WITHOUT_XIAOMI_PLUGIN=1
+            ;;
+        *)
+            echo "❌ 未知参数: $arg"
+            echo "用法: $0 [--build-only] [--without-xiaomi-plugin]"
+            exit 1
+            ;;
+    esac
+done
 
 echo "==> 正在编译 ${APP_NAME}..."
 mkdir -p build
@@ -19,9 +32,24 @@ clang -O2 -fobjc-arc \
     -c Sources/ObjCBridge.m \
     -o build/ObjCBridge.o
 
+shopt -s nullglob
+SWIFT_SOURCES=(Sources/*.swift Sources/Plugins/*.swift)
+SWIFT_DEFINES=()
+EXTRA_FRAMEWORKS=()
+
+if [ "$WITHOUT_XIAOMI_PLUGIN" -eq 1 ]; then
+    echo "    插件配置: 排除 XiaomiRemote 插件 (--without-xiaomi-plugin)"
+    SWIFT_DEFINES+=(-D F5RELAY_WITHOUT_XIAOMI_PLUGIN)
+else
+    echo "    插件配置: 包含内置 XiaomiRemote 插件 (CoreBluetooth ATVV)"
+    SWIFT_SOURCES+=(Sources/Plugins/XiaomiRemote/*.swift)
+    EXTRA_FRAMEWORKS+=(-framework CoreBluetooth)
+fi
+
 swiftc -O \
     -target arm64-apple-macosx13.0 \
     -import-objc-header Sources/F5Relay-Bridging-Header.h \
+    "${SWIFT_DEFINES[@]}" \
     -framework Cocoa \
     -framework ApplicationServices \
     -framework ServiceManagement \
@@ -31,8 +59,9 @@ swiftc -O \
     -framework CoreAudio \
     -framework QuartzCore \
     -framework IOKit \
+    "${EXTRA_FRAMEWORKS[@]}" \
     build/ObjCBridge.o \
-    Sources/*.swift \
+    "${SWIFT_SOURCES[@]}" \
     -o "build/${APP_NAME}"
 
 echo "==> 组装 ${BUNDLE_NAME}..."

@@ -11,6 +11,8 @@ BOOL F5RelayTryObjC(void (NS_NOESCAPE ^block)(void), NSError * _Nullable * _Null
 /// 单个 HID 设备的 UserKeyMapping 快照
 @interface F5RelayHIDDeviceInfo : NSObject
 @property (nonatomic, readonly) uint64_t registryID;
+@property (nonatomic, readonly) uint32_t vendorID;
+@property (nonatomic, readonly) uint32_t productID;
 @property (nonatomic, readonly, copy) NSString *productName;
 @property (nonatomic, readonly) BOOL isValid;
 @property (nonatomic, readonly, copy, nullable) NSString *errorMessage;

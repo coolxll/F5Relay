@@ -10,6 +10,8 @@
 
 @interface F5RelayHIDDeviceInfo ()
 @property (nonatomic, readwrite) uint64_t registryID;
+@property (nonatomic, readwrite) uint32_t vendorID;
+@property (nonatomic, readwrite) uint32_t productID;
 @property (nonatomic, readwrite, copy) NSString *productName;
 @property (nonatomic, readwrite) BOOL isValid;
 @property (nonatomic, readwrite, copy, nullable) NSString *errorMessage;
@@ -19,6 +21,8 @@
 @implementation F5RelayHIDDeviceInfo
 
 - (instancetype)initWithRegistryID:(uint64_t)registryID
+                          vendorID:(uint32_t)vendorID
+                         productID:(uint32_t)productID
                        productName:(NSString *)productName
                            isValid:(BOOL)isValid
                       errorMessage:(nullable NSString *)errorMessage
@@ -26,6 +30,8 @@
     self = [super init];
     if (self) {
         _registryID = registryID;
+        _vendorID = vendorID;
+        _productID = productID;
         _productName = [productName copy];
         _isValid = isValid;
         _errorMessage = [errorMessage copy];
@@ -176,9 +182,19 @@ NSArray<F5RelayHIDDeviceInfo *> * _Nullable F5RelayCopyTargetHIDDevices(NSError 
                 ? (NSString *)productObj
                 : @"HID Keyboard";
 
+            uint64_t rawVendorID = 0;
+            id vendorObj = CFBridgingRelease(IOHIDServiceClientCopyProperty(svc, CFSTR(kIOHIDVendorIDKey)));
+            uint32_t vendorID = F5RelayParseUInt64(vendorObj, &rawVendorID) ? (uint32_t)(rawVendorID & 0xFFFFFFFFULL) : 0;
+
+            uint64_t rawProductID = 0;
+            id productIDObj = CFBridgingRelease(IOHIDServiceClientCopyProperty(svc, CFSTR(kIOHIDProductIDKey)));
+            uint32_t productID = F5RelayParseUInt64(productIDObj, &rawProductID) ? (uint32_t)(rawProductID & 0xFFFFFFFFULL) : 0;
+
             id mappingProp = CFBridgingRelease(IOHIDServiceClientCopyProperty(svc, CFSTR(kIOHIDUserKeyUsageMapKey)));
             if (mappingProp == nil || [mappingProp isKindOfClass:[NSNull class]]) {
                 F5RelayHIDDeviceInfo *info = [[F5RelayHIDDeviceInfo alloc] initWithRegistryID:registryID
+                                                                                     vendorID:vendorID
+                                                                                    productID:productID
                                                                                   productName:productName
                                                                                       isValid:YES
                                                                                  errorMessage:nil
@@ -189,6 +205,8 @@ NSArray<F5RelayHIDDeviceInfo *> * _Nullable F5RelayCopyTargetHIDDevices(NSError 
 
             if (![mappingProp isKindOfClass:[NSArray class]]) {
                 F5RelayHIDDeviceInfo *info = [[F5RelayHIDDeviceInfo alloc] initWithRegistryID:registryID
+                                                                                     vendorID:vendorID
+                                                                                    productID:productID
                                                                                   productName:productName
                                                                                       isValid:NO
                                                                                  errorMessage:@"UserKeyMapping 属性非数组类型"
@@ -221,6 +239,8 @@ NSArray<F5RelayHIDDeviceInfo *> * _Nullable F5RelayCopyTargetHIDDevices(NSError 
             }
 
             F5RelayHIDDeviceInfo *info = [[F5RelayHIDDeviceInfo alloc] initWithRegistryID:registryID
+                                                                                 vendorID:vendorID
+                                                                                productID:productID
                                                                               productName:productName
                                                                                   isValid:valid
                                                                              errorMessage:parseError
