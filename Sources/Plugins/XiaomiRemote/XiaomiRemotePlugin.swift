@@ -25,6 +25,8 @@ final class XiaomiRemotePlugin: NSObject, F5RelayInputPlugin {
     private var lastSyncedHIDConfig: XiaomiRemoteHIDConfig? = nil
     private var lastSyncedBLEEnabled: Bool? = nil
     private var lastSyncedPeripheralUUID: String = ""
+    private var lastObservedInputMonitoringStatus: XiaomiInputMonitoringStatus? = nil
+    private var lastObservedBluetoothUnauthorized: Bool? = nil
     private var isBoundToManagers: Bool = false
 
     private override init() {
@@ -33,6 +35,43 @@ final class XiaomiRemotePlugin: NSObject, F5RelayInputPlugin {
 
     var isActive: Bool {
         stateLock.withLock { _isEffectiveEnabled }
+    }
+
+    var currentInputMonitoringStatus: XiaomiInputMonitoringStatus {
+        XiaomiRemoteHIDMapper.shared.currentInputMonitoringStatus
+    }
+
+    var isBluetoothUnauthorized: Bool {
+        XiaomiBLEAudioManager.shared.isBluetoothUnauthorized
+    }
+
+    var batteryPercent: Int? {
+        guard isActive else { return nil }
+        return XiaomiBLEAudioManager.shared.batteryPercent
+    }
+
+    var batteryDisplayText: String? {
+        XiaomiBLEBatteryParser.formatBatteryBadge(batteryPercent)
+    }
+
+    @discardableResult
+    func requestOrOpenInputMonitoringPermission() -> XiaomiInputMonitoringStatus {
+        let status = XiaomiRemoteHIDMapper.shared.requestOrOpenInputMonitoringPermission()
+        stateLock.withLock {
+            lastObservedInputMonitoringStatus = status
+        }
+        if status == .granted, isActive {
+            _ = XiaomiRemoteHIDMapper.shared.retryInputMonitoringIfPermitted()
+        }
+        currentHost?.pluginStateDidChange(pluginID: Self.pluginID)
+        return status
+    }
+
+    func openBluetoothPrivacySettings() {
+        KeyInterceptor.shared.log("[XiaomiRemotePlugin] 打开系统设置 → 隐私与安全性 → 蓝牙")
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     var statusDisplayText: String {
@@ -45,9 +84,16 @@ final class XiaomiRemotePlugin: NSObject, F5RelayInputPlugin {
         guard master else {
             return "已暂停 (总开关已关闭)"
         }
-        let bleText = XiaomiBLEAudioManager.shared.state.displayText
+        let bleState = XiaomiBLEAudioManager.shared.state
+        var text = bleState.displayText
+        if bleState.isConnectedOrStreaming, let batteryText = batteryDisplayText {
+            text += " · \(batteryText)"
+        }
         let needsInputMon = keyMapping && !XiaomiRemoteHIDMapper.shared.isInputMonitoringAvailable
-        return needsInputMon ? "\(bleText) · 5键需输入监控权限" : bleText
+        if needsInputMon {
+            text += " · 5键需输入监控权限"
+        }
+        return text
     }
 
     func attach(host: F5RelayPluginHost) {
@@ -74,6 +120,11 @@ final class XiaomiRemotePlugin: NSObject, F5RelayInputPlugin {
             if case .connected = state, self.isActive {
                 XiaomiRemoteHIDMapper.shared.reconcileDeviceMappingsAsync()
             }
+            self.currentHost?.pluginStateDidChange(pluginID: Self.pluginID)
+        }
+
+        XiaomiBLEAudioManager.shared.onBatteryPercentChanged = { [weak self] _ in
+            guard let self = self else { return }
             self.currentHost?.pluginStateDidChange(pluginID: Self.pluginID)
         }
 
@@ -206,6 +257,25 @@ final class XiaomiRemotePlugin: NSObject, F5RelayInputPlugin {
         }
     }
 
+    func handlePermissionRefresh() {
+        if isActive {
+            XiaomiBLEAudioManager.shared.refreshBatteryLevel()
+        }
+        let recovered = isActive ? XiaomiRemoteHIDMapper.shared.retryInputMonitoringIfPermitted() : false
+        let currentInputStatus = currentInputMonitoringStatus
+        let currentBTUnauthorized = isBluetoothUnauthorized
+        let statusChanged = stateLock.withLock { () -> Bool in
+            let changed = (lastObservedInputMonitoringStatus != nil && lastObservedInputMonitoringStatus != currentInputStatus)
+                || (lastObservedBluetoothUnauthorized != nil && lastObservedBluetoothUnauthorized != currentBTUnauthorized)
+            lastObservedInputMonitoringStatus = currentInputStatus
+            lastObservedBluetoothUnauthorized = currentBTUnauthorized
+            return changed
+        }
+        if recovered || statusChanged {
+            currentHost?.pluginStateDidChange(pluginID: Self.pluginID)
+        }
+    }
+
     func handleReconnectRequest() {
         guard isActive else { return }
         KeyInterceptor.shared.log("[XiaomiRemotePlugin] 触发重新连接小米遥控器")
@@ -225,7 +295,9 @@ final class XiaomiRemotePlugin: NSObject, F5RelayInputPlugin {
     }
 
     func statusMenuItems() -> [NSMenuItem] {
-        let (configured, master) = stateLock.withLock { (_isConfiguredEnabled, _isMasterEnabled) }
+        let (configured, master, keyMapping) = stateLock.withLock {
+            (_isConfiguredEnabled, _isMasterEnabled, _isKeyMappingEnabled)
+        }
         guard configured else { return [] }
 
         let statusItem = NSMenuItem(
@@ -235,6 +307,31 @@ final class XiaomiRemotePlugin: NSObject, F5RelayInputPlugin {
         )
         statusItem.isEnabled = false
 
+        var items: [NSMenuItem] = [statusItem]
+
+        if keyMapping && !XiaomiRemoteHIDMapper.shared.isInputMonitoringAvailable {
+            switch currentInputMonitoringStatus {
+            case .notDetermined:
+                let permItem = NSMenuItem(
+                    title: "⚠️ 输入监控权限: 未请求 (点击授权)",
+                    action: #selector(inputMonitoringMenuItemClicked),
+                    keyEquivalent: ""
+                )
+                permItem.target = self
+                items.append(permItem)
+            case .denied:
+                let permItem = NSMenuItem(
+                    title: "⚠️ 输入监控权限: 未授权 (点击授权)",
+                    action: #selector(inputMonitoringMenuItemClicked),
+                    keyEquivalent: ""
+                )
+                permItem.target = self
+                items.append(permItem)
+            case .granted:
+                break
+            }
+        }
+
         let reconnectItem = NSMenuItem(
             title: "重新连接小米遥控器",
             action: #selector(reconnectMenuItemClicked),
@@ -242,8 +339,9 @@ final class XiaomiRemotePlugin: NSObject, F5RelayInputPlugin {
         )
         reconnectItem.target = self
         reconnectItem.isEnabled = master
+        items.append(reconnectItem)
 
-        return [statusItem, reconnectItem]
+        return items
     }
 
     func shutdown() {
@@ -259,5 +357,9 @@ final class XiaomiRemotePlugin: NSObject, F5RelayInputPlugin {
 
     @objc private func reconnectMenuItemClicked() {
         handleReconnectRequest()
+    }
+
+    @objc private func inputMonitoringMenuItemClicked() {
+        _ = requestOrOpenInputMonitoringPermission()
     }
 }

@@ -1,45 +1,37 @@
 import Cocoa
 import ApplicationServices
 import AVFoundation
-import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5RelayPluginHost {
     private var statusItem: NSStatusItem!
     private var modeDetailMenuItem: NSMenuItem!
     private var corruptedConfigWarningMenuItem: NSMenuItem!
 
-    // 运行模式子菜单项
-    private var modeParentMenuItem: NSMenuItem!
-    private var modeASRMenuItem: NSMenuItem!
-    private var modeWeChatMenuItem: NSMenuItem!
-
-    // 在线后端与识别引擎子菜单项
+    // 识别引擎子菜单项
     private var backendParentMenuItem: NSMenuItem!
     private var providerMenuItems: [ASRHubProvider: NSMenuItem] = [:]
     private var openAICompatMenuItem: NSMenuItem!
 
-    // 听写功能开关
-    private var llmPolishMenuItem: NSMenuItem!
-    private var soundFeedbackMenuItem: NSMenuItem!
-    private var livePreviewMenuItem: NSMenuItem!
-
-    // 原有按键拦截开关
+    // 高频运行控制开关
     private var toggleMenuItem: NSMenuItem!
-    private var rawF5PassThroughMenuItem: NSMenuItem!
+    private var llmPolishMenuItem: NSMenuItem!
 
-    // 状态行
+    // 顶层条件权限告警行（仅未授权时显示）
     private var authMenuItem: NSMenuItem!
     private var micAuthMenuItem: NSMenuItem!
+
+    // 诊断与工具子菜单状态行
+    private var diagAuthMenuItem: NSMenuItem!
+    private var diagMicAuthMenuItem: NSMenuItem!
     private var tapStatusMenuItem: NSMenuItem!
     private var hidStatusMenuItem: NSMenuItem!
     private var onlineStatusMenuItem: NSMenuItem!
     private var injectedPluginMenuItems: [NSMenuItem] = []
 
-    // 操作项
+    // 历史与诊断操作项
     private var copyLastTranscriptMenuItem: NSMenuItem!
     private var historyParentMenuItem: NSMenuItem!
     private var testTriggerMenuItem: NSMenuItem!
-    private var launchAtLoginMenuItem: NSMenuItem!
 
     private static let steadyStateHIDCheckIntervalSec: TimeInterval = 15.0
     private static let historyTimeFormatter: DateFormatter = {
@@ -398,12 +390,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         menu.autoenablesItems = false
         menu.delegate = self
 
-        // 标题与模式摘要
-        let titleItem = NSMenuItem(title: "F5Relay 2.0 (在线语音听写 / 微信中继)", action: nil, keyEquivalent: "")
-        titleItem.isEnabled = false
-        menu.addItem(titleItem)
-
-        modeDetailMenuItem = NSMenuItem(title: "初始化中...", action: nil, keyEquivalent: "")
+        // 顶部单行摘要 + 异常配置告警
+        modeDetailMenuItem = NSMenuItem(title: "F5Relay · 初始化中...", action: nil, keyEquivalent: "")
         modeDetailMenuItem.isEnabled = false
         menu.addItem(modeDetailMenuItem)
 
@@ -416,26 +404,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         corruptedConfigWarningMenuItem.isHidden = true
         menu.addItem(corruptedConfigWarningMenuItem)
 
+        // 条件权限告警（已授权时完全隐藏）
+        authMenuItem = NSMenuItem(title: "⚠️ 辅助功能权限: 未授权 (点击授权)", action: #selector(handleAuthCheck), keyEquivalent: "")
+        authMenuItem.target = self
+        authMenuItem.isHidden = true
+        menu.addItem(authMenuItem)
+
+        micAuthMenuItem = NSMenuItem(title: "⚠️ 麦克风权限: 未授权 (点击设置)", action: #selector(handleMicAuthCheck), keyEquivalent: "")
+        micAuthMenuItem.target = self
+        micAuthMenuItem.isHidden = true
+        menu.addItem(micAuthMenuItem)
+
         menu.addItem(NSMenuItem.separator())
 
-        // 运行模式子菜单
-        modeParentMenuItem = NSMenuItem(title: "运行模式", action: nil, keyEquivalent: "")
-        let modeSubmenu = NSMenu()
-        modeSubmenu.autoenablesItems = false
+        // 高频运行控制
+        toggleMenuItem = NSMenuItem(title: "启用听写与按键拦截", action: #selector(toggleEnabled), keyEquivalent: "")
+        toggleMenuItem.target = self
+        toggleMenuItem.state = KeyInterceptor.shared.isEnabled ? .on : .off
+        menu.addItem(toggleMenuItem)
 
-        modeASRMenuItem = NSMenuItem(title: OperatingMode.asr.displayName, action: #selector(selectASRMode), keyEquivalent: "")
-        modeASRMenuItem.target = self
-        modeSubmenu.addItem(modeASRMenuItem)
-
-        modeWeChatMenuItem = NSMenuItem(title: OperatingMode.wechatRelay.displayName, action: #selector(selectWeChatRelayMode), keyEquivalent: "")
-        modeWeChatMenuItem.target = self
-        modeSubmenu.addItem(modeWeChatMenuItem)
-
-        modeParentMenuItem.submenu = modeSubmenu
-        menu.addItem(modeParentMenuItem)
-
-        // 在线后端与识别引擎子菜单
-        backendParentMenuItem = NSMenuItem(title: "在线后端与识别引擎", action: nil, keyEquivalent: "")
+        // 识别引擎子菜单
+        backendParentMenuItem = NSMenuItem(title: "识别引擎", action: nil, keyEquivalent: "")
         let backendSubmenu = NSMenu()
         backendSubmenu.autoenablesItems = false
 
@@ -461,71 +450,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         openAICompatMenuItem.target = self
         backendSubmenu.addItem(openAICompatMenuItem)
 
-        backendSubmenu.addItem(NSMenuItem.separator())
-
-        let configBackendItem = NSMenuItem(title: "配置在线语音与 LLM 润色...", action: #selector(openBackendConfig), keyEquivalent: "")
-        configBackendItem.target = self
-        backendSubmenu.addItem(configBackendItem)
-
         backendParentMenuItem.submenu = backendSubmenu
         menu.addItem(backendParentMenuItem)
 
-        // LLM 润色 & 顶层快速配置入口 & 提示音反馈
+        // LLM 润色开关（插件状态项将按需插入此项之后）
         llmPolishMenuItem = NSMenuItem(title: "LLM 润色: 未开启", action: #selector(toggleLLMPolish), keyEquivalent: "")
         llmPolishMenuItem.target = self
         menu.addItem(llmPolishMenuItem)
 
-        let topConfigItem = NSMenuItem(title: "配置在线语音与 LLM 润色...", action: #selector(openBackendConfig), keyEquivalent: ",")
-        topConfigItem.target = self
-        menu.addItem(topConfigItem)
-
-        soundFeedbackMenuItem = NSMenuItem(title: "提示音反馈", action: #selector(toggleSoundFeedback), keyEquivalent: "")
-        soundFeedbackMenuItem.target = self
-        menu.addItem(soundFeedbackMenuItem)
-
-        livePreviewMenuItem = NSMenuItem(title: "边录边显实时字幕", action: #selector(toggleLivePreview), keyEquivalent: "")
-        livePreviewMenuItem.target = self
-        menu.addItem(livePreviewMenuItem)
-
         menu.addItem(NSMenuItem.separator())
 
-        // 原有总开关 & 原始 F5 穿透开关
-        toggleMenuItem = NSMenuItem(title: "启用按键拦截与中继", action: #selector(toggleEnabled), keyEquivalent: "")
-        toggleMenuItem.target = self
-        toggleMenuItem.state = KeyInterceptor.shared.isEnabled ? .on : .off
-        menu.addItem(toggleMenuItem)
-
-        rawF5PassThroughMenuItem = NSMenuItem(title: "原始 F5 键穿透 (放行功能键)", action: #selector(toggleRawF5PassThrough), keyEquivalent: "p")
-        rawF5PassThroughMenuItem.target = self
-        rawF5PassThroughMenuItem.state = KeyInterceptor.shared.isRawF5PassThrough ? .on : .off
-        menu.addItem(rawF5PassThroughMenuItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // 状态监控行
-        authMenuItem = NSMenuItem(title: "辅助功能权限: 检查中...", action: #selector(handleAuthCheck), keyEquivalent: "")
-        authMenuItem.target = self
-        menu.addItem(authMenuItem)
-
-        micAuthMenuItem = NSMenuItem(title: "麦克风权限: 检查中...", action: #selector(handleMicAuthCheck), keyEquivalent: "")
-        micAuthMenuItem.target = self
-        menu.addItem(micAuthMenuItem)
-
-        tapStatusMenuItem = NSMenuItem(title: "按键拦截器: 检查中...", action: nil, keyEquivalent: "")
-        tapStatusMenuItem.isEnabled = false
-        menu.addItem(tapStatusMenuItem)
-
-        hidStatusMenuItem = NSMenuItem(title: "麦克风重定向: 检查中...", action: nil, keyEquivalent: "")
-        hidStatusMenuItem.isEnabled = false
-        menu.addItem(hidStatusMenuItem)
-
-        onlineStatusMenuItem = NSMenuItem(title: "在线服务状态: 未检测", action: #selector(openBackendConfig), keyEquivalent: "")
-        onlineStatusMenuItem.target = self
-        menu.addItem(onlineStatusMenuItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        // 复制上次识别结果 & 最近识别历史 & 测试触发
+        // 历史记录
         copyLastTranscriptMenuItem = NSMenuItem(title: "复制上次识别结果 (暂无)", action: #selector(copyLastTranscript), keyEquivalent: "c")
         copyLastTranscriptMenuItem.target = self
         copyLastTranscriptMenuItem.isEnabled = false
@@ -538,29 +473,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         historyParentMenuItem.isEnabled = false
         menu.addItem(historyParentMenuItem)
 
+        menu.addItem(NSMenuItem.separator())
+
+        // 管理与诊断
+        let settingsItem = NSMenuItem(title: "设置...", action: #selector(openBackendConfig), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        let diagParentItem = NSMenuItem(title: "诊断与工具", action: nil, keyEquivalent: "")
+        let diagSubmenu = NSMenu()
+        diagSubmenu.autoenablesItems = false
+
+        diagAuthMenuItem = NSMenuItem(title: "辅助功能权限: 检查中...", action: #selector(handleAuthCheck), keyEquivalent: "")
+        diagAuthMenuItem.target = self
+        diagSubmenu.addItem(diagAuthMenuItem)
+
+        diagMicAuthMenuItem = NSMenuItem(title: "麦克风权限: 检查中...", action: #selector(handleMicAuthCheck), keyEquivalent: "")
+        diagMicAuthMenuItem.target = self
+        diagSubmenu.addItem(diagMicAuthMenuItem)
+
+        tapStatusMenuItem = NSMenuItem(title: "按键拦截器: 检查中...", action: nil, keyEquivalent: "")
+        tapStatusMenuItem.isEnabled = false
+        diagSubmenu.addItem(tapStatusMenuItem)
+
+        hidStatusMenuItem = NSMenuItem(title: "麦克风重定向: 检查中...", action: nil, keyEquivalent: "")
+        hidStatusMenuItem.isEnabled = false
+        diagSubmenu.addItem(hidStatusMenuItem)
+
+        onlineStatusMenuItem = NSMenuItem(title: "在线服务状态: 未检测", action: #selector(openBackendConfig), keyEquivalent: "")
+        onlineStatusMenuItem.target = self
+        diagSubmenu.addItem(onlineStatusMenuItem)
+
+        diagSubmenu.addItem(NSMenuItem.separator())
+
         testTriggerMenuItem = NSMenuItem(title: "测试触发", action: #selector(testTrigger), keyEquivalent: "t")
         testTriggerMenuItem.target = self
-        menu.addItem(testTriggerMenuItem)
+        diagSubmenu.addItem(testTriggerMenuItem)
 
-        menu.addItem(NSMenuItem.separator())
-
-        // 开机自启、配置文件 & 日志
-        launchAtLoginMenuItem = NSMenuItem(title: "开机自启", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-        launchAtLoginMenuItem.target = self
-        menu.addItem(launchAtLoginMenuItem)
-        updateLaunchAtLoginState()
-
-        let openConfigFileItem = NSMenuItem(title: "打开配置文件 (~/.config/f5relay/config.json)", action: #selector(openConfigFile), keyEquivalent: "")
+        let openConfigFileItem = NSMenuItem(title: "打开配置文件", action: #selector(openConfigFile), keyEquivalent: "")
         openConfigFileItem.target = self
-        menu.addItem(openConfigFileItem)
+        diagSubmenu.addItem(openConfigFileItem)
 
-        let openLogItem = NSMenuItem(title: "查看运行日志 (/tmp/f5relay.log)", action: #selector(openLogFile), keyEquivalent: "l")
+        let openLogItem = NSMenuItem(title: "查看运行日志", action: #selector(openLogFile), keyEquivalent: "l")
         openLogItem.target = self
-        menu.addItem(openLogItem)
+        diagSubmenu.addItem(openLogItem)
 
-        menu.addItem(NSMenuItem.separator())
+        diagParentItem.submenu = diagSubmenu
+        menu.addItem(diagParentItem)
 
-        // 退出
         let quitItem = NSMenuItem(title: "退出 F5Relay", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
@@ -571,7 +531,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
 
     func menuWillOpen(_ menu: NSMenu) {
         syncExternalConfigIfChanged(force: true)
-        updateLaunchAtLoginState()
         updateStatusMenuUI()
 
         // 后台核验 HID 映射状态
@@ -693,14 +652,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
 
     private func updateStatusMenuUI() {
         let cfg = ASRConfig.shared.snapshot()
-        let isPassThrough = KeyInterceptor.shared.isRawF5PassThrough
 
         corruptedConfigWarningMenuItem.isHidden = !ASRConfig.shared.hasCorruptedConfigOnDisk
-
-        // 模式勾选与摘要
-        modeASRMenuItem.state = (cfg.operatingMode == .asr) ? .on : .off
-        modeWeChatMenuItem.state = (cfg.operatingMode == .wechatRelay) ? .on : .off
-        modeParentMenuItem.title = "运行模式: \(cfg.operatingMode.shortName)"
 
         // 后端勾选
         for (provider, item) in providerMenuItems {
@@ -708,10 +661,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         }
         openAICompatMenuItem.state = (cfg.backendType == .openAICompat) ? .on : .off
         backendParentMenuItem.title = (cfg.backendType == .asrHub)
-            ? "在线后端: asr-hub (\(cfg.asrHubProvider.rawValue))"
-            : "在线后端: OpenAI (\(cfg.hudProviderLabel))"
+            ? "识别引擎: asr-hub (\(cfg.asrHubProvider.rawValue))"
+            : "识别引擎: OpenAI (\(cfg.hudProviderLabel))"
 
-        // 润色与提示音开关（asr-hub 与 OpenAI 兼容模式均支持）
+        // 润色开关（asr-hub 与 OpenAI 兼容模式均支持）
         llmPolishMenuItem.isEnabled = true
         llmPolishMenuItem.state = cfg.llmPolishEnabled ? .on : .off
         let statusWord = cfg.llmPolishEnabled ? "已开启" : "未开启"
@@ -721,7 +674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
                 if serverCfg.isConfigured {
                     llmPolishMenuItem.title = "LLM 润色: \(statusWord) (asr-hub · \(serverCfg.model))"
                 } else {
-                    llmPolishMenuItem.title = "LLM 润色: 服务端未配置 ⚠️ (点击设置)"
+                    llmPolishMenuItem.title = "LLM 润色: 服务端未就绪 ⚠️ (点击查看)"
                 }
             } else {
                 llmPolishMenuItem.title = "LLM 润色: \(statusWord) (asr-hub 服务端)"
@@ -730,43 +683,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
             llmPolishMenuItem.title = "LLM 润色: \(statusWord) (直连 · \(cfg.normalizedClientLLMModel))"
         }
 
-        soundFeedbackMenuItem.state = cfg.soundFeedbackEnabled ? .on : .off
-        livePreviewMenuItem.isEnabled = (cfg.operatingMode == .asr)
-        livePreviewMenuItem.state = cfg.livePreviewEnabled ? .on : .off
-
-        // 顶部摘要
-        let f5Desc = isPassThrough ? "原始 F5: 穿透" : "原始 F5: 拦截"
+        // 顶部单行摘要
         if cfg.operatingMode == .asr {
             let polishSuffix = cfg.llmPolishEnabled ? "+润色" : ""
-            let activePluginCount = F5RelayPluginRegistry.shared.plugins.filter(\.isActive).count
-            let pluginSuffix = activePluginCount > 0 ? " · 插件:\(activePluginCount)" : ""
-            let remoteSuffix = cfg.remoteTriggerEnabled ? " · 远程麦" : ""
             let backendDesc = (cfg.backendType == .asrHub)
                 ? "asr-hub/\(cfg.asrHubProvider.rawValue)\(polishSuffix)"
                 : "OpenAI/\(cfg.hudProviderLabel)\(polishSuffix)"
-            modeDetailMenuItem.title = "闪电说听写 · \(backendDesc)\(pluginSuffix)\(remoteSuffix) · \(f5Desc)"
+            modeDetailMenuItem.title = "F5Relay · 闪电说听写 (\(backendDesc))"
         } else {
-            modeDetailMenuItem.title = "微信中继 (Fn+Space) · \(f5Desc)"
+            modeDetailMenuItem.title = "F5Relay · 微信中继 (Fn+Space)"
         }
 
         toggleMenuItem.state = KeyInterceptor.shared.isEnabled ? .on : .off
-        rawF5PassThroughMenuItem.state = isPassThrough ? .on : .off
 
-        // 权限与状态行
+        // 权限状态：顶层仅未授权时告警显示；诊断子菜单始终可见
         let isTrusted = AXIsProcessTrusted()
-        authMenuItem.title = isTrusted ? "辅助功能权限: 已授权 ✅" : "⚠️ 辅助功能权限: 未授权 (点击设置)"
+        authMenuItem.isHidden = isTrusted
+        authMenuItem.title = "⚠️ 辅助功能权限: 未授权 (点击授权)"
+        diagAuthMenuItem.title = isTrusted ? "辅助功能权限: 已授权 ✅" : "⚠️ 辅助功能权限: 未授权 (点击授权)"
 
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let micTitle: String
         switch micStatus {
         case .authorized:
-            micAuthMenuItem.title = "麦克风权限: 已授权 ✅"
+            micTitle = "麦克风权限: 已授权 ✅"
         case .notDetermined:
-            micAuthMenuItem.title = "⚠️ 麦克风权限: 未请求 (点击授权)"
+            micTitle = "⚠️ 麦克风权限: 未请求 (点击授权)"
         case .denied, .restricted:
-            micAuthMenuItem.title = "⚠️ 麦克风权限: 未授权 (点击设置)"
+            micTitle = "⚠️ 麦克风权限: 未授权 (点击设置)"
         @unknown default:
-            micAuthMenuItem.title = "⚠️ 麦克风权限: 未知 (点击设置)"
+            micTitle = "⚠️ 麦克风权限: 未知 (点击设置)"
         }
+        micAuthMenuItem.isHidden = (micStatus == .authorized)
+        micAuthMenuItem.title = micTitle
+        diagMicAuthMenuItem.title = micTitle
 
         let isRunning = KeyInterceptor.shared.isRunning
         tapStatusMenuItem.title = isRunning ? "按键拦截器: 正常运行 ✅" : "按键拦截器: 未就绪 ⏸"
@@ -799,20 +749,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         }
     }
 
-    @objc private func selectASRMode() {
-        ASRConfig.shared.operatingMode = .asr
-        KeyInterceptor.shared.syncFromConfig()
-        handleModeTransitionIfNeeded()
-        updateStatusMenuUI()
-    }
-
-    @objc private func selectWeChatRelayMode() {
-        ASRConfig.shared.operatingMode = .wechatRelay
-        KeyInterceptor.shared.syncFromConfig()
-        handleModeTransitionIfNeeded()
-        updateStatusMenuUI()
-    }
-
     @objc private func selectASRHubProvider(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let provider = ASRHubProvider(rawValue: raw) else { return }
@@ -832,6 +768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
                 onSaved: { [weak self] in
                     KeyInterceptor.shared.syncFromConfig()
                     self?.syncInputPluginsFromConfig(forceReconcileOnRelease: true)
+                    _ = self?.handleModeTransitionIfNeeded()
                     self?.updateStatusMenuUI()
                     self?.refreshOnlineServiceStatus()
                 },
@@ -864,21 +801,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         if !NSWorkspace.shared.open(url) {
             NSWorkspace.shared.activateFileViewerSelecting([url])
         }
-    }
-
-    @objc private func toggleSoundFeedback() {
-        ASRConfig.shared.soundFeedbackEnabled.toggle()
-        updateStatusMenuUI()
-    }
-
-    @objc private func toggleLivePreview() {
-        ASRConfig.shared.livePreviewEnabled.toggle()
-        updateStatusMenuUI()
-    }
-
-    @objc private func toggleRawF5PassThrough() {
-        KeyInterceptor.shared.isRawF5PassThrough.toggle()
-        updateStatusMenuUI()
     }
 
     @objc private func handleAuthCheck() {
@@ -927,7 +849,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         let newItems = F5RelayPluginRegistry.shared.statusMenuItems()
         guard !newItems.isEmpty else { return }
 
-        let anchorIndex = menu.index(of: onlineStatusMenuItem)
+        let anchorIndex = menu.index(of: llmPolishMenuItem)
         guard anchorIndex >= 0 else { return }
         var insertIndex = anchorIndex + 1
         for item in newItems {
@@ -1022,31 +944,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
             return compact
         }
         return String(compact.prefix(maxChars)) + "…"
-    }
-
-    private func updateLaunchAtLoginState() {
-        if #available(macOS 13.0, *) {
-            let status = SMAppService.mainApp.status
-            launchAtLoginMenuItem.state = (status == .enabled) ? .on : .off
-        } else {
-            launchAtLoginMenuItem.isEnabled = false
-            launchAtLoginMenuItem.title = "开机自启 (需 macOS 13+)"
-        }
-    }
-
-    @objc private func toggleLaunchAtLogin() {
-        if #available(macOS 13.0, *) {
-            do {
-                if SMAppService.mainApp.status == .enabled {
-                    try SMAppService.mainApp.unregister()
-                } else {
-                    try SMAppService.mainApp.register()
-                }
-            } catch {
-                KeyInterceptor.shared.log("[AppDelegate] 切换开机自启动失败: \(error)")
-            }
-            updateLaunchAtLoginState()
-        }
     }
 
     @objc private func testTrigger() {
