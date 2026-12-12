@@ -8,6 +8,7 @@
   "clientLLMSystemPrompt": "你是一个语音听写文字润色助手。请去除口语填充词（如呃、啊、那个、就是说）、修正明显同音错别字、补充合理标点并保持原意与语气，只输出润色后的最终文本，不要解释或加引号。",
   "holdThresholdMs": 350,
   "isRawF5PassThrough": true,
+  "keyboardAvoidRemoteInputDevice": true,
   "livePreviewEnabled": true,
   "llmPolishEnabled": false,
   "llmPolishSource": "asrHubServer",
@@ -15,6 +16,12 @@
   "openAIEndpointURL": "https://api.openai.com/v1/audio/transcriptions",
   "openAIModel": "whisper-1",
   "operatingMode": "asr",
+  "remoteInputDeviceUID": "MiRemoteV2ch_UID",
+  "remoteTailDrainMs": 180,
+  "remoteTriggerEnabled": false,
+  "remoteTriggerEventUserData": 1481195855,
+  "remoteTriggerKey": "rightOption",
+  "remoteTriggerRequireSyntheticMarker": true,
   "requestTimeoutSeconds": 35,
   "soundFeedbackEnabled": true
 }

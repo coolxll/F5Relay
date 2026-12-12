@@ -137,6 +137,7 @@ final class RecordingHUD {
     private var sessionMaxLiveWidth: CGFloat = 0
     private var currentHandsFree: Bool = false
     private var currentLiveProviderLabel: String? = nil
+    private var currentSourceBadge: String? = nil
 
     private let pillHeight: CGFloat = 42
     private let minPillWidth: CGFloat = 190
@@ -377,12 +378,13 @@ final class RecordingHUD {
         return (lineCount, usedHeight)
     }
 
-    func showRecording(handsFree: Bool, startDate: Date) {
+    func showRecording(handsFree: Bool, startDate: Date, sourceBadge: String? = nil) {
         cancelAutoHide()
         visibilityGeneration &+= 1
 
         let isNewSession = (recordingStartDate != startDate)
         currentHandsFree = handsFree
+        currentSourceBadge = Self.normalizedSourceBadge(sourceBadge)
 
         spinner.stopAnimation(nil)
         spinner.isHidden = true
@@ -409,11 +411,12 @@ final class RecordingHUD {
         primaryLabel.isHidden = false
         primaryLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         primaryLabel.textColor = .secondaryLabelColor
-        if liveTranscriptLabel.isHidden {
-            primaryLabel.stringValue = handsFree ? "免提中 · 再按结束 · Esc 取消" : "松开结束 · Esc 取消"
-        } else {
-            primaryLabel.stringValue = makeLiveRecordingHint(providerLabel: currentLiveProviderLabel, handsFree: handsFree)
-        }
+        primaryLabel.stringValue = Self.makeRecordingHint(
+            sourceBadge: currentSourceBadge,
+            providerLabel: currentLiveProviderLabel,
+            handsFree: handsFree,
+            hasLiveTranscript: !liveTranscriptLabel.isHidden
+        )
 
         secondaryLabel.isHidden = true
         secondaryLabel.stringValue = ""
@@ -427,11 +430,12 @@ final class RecordingHUD {
         primaryLabel.isHidden = false
         primaryLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         primaryLabel.textColor = .secondaryLabelColor
-        if liveTranscriptLabel.isHidden {
-            primaryLabel.stringValue = handsFree ? "免提中 · 再按结束 · Esc 取消" : "松开结束 · Esc 取消"
-        } else {
-            primaryLabel.stringValue = makeLiveRecordingHint(providerLabel: currentLiveProviderLabel, handsFree: handsFree)
-        }
+        primaryLabel.stringValue = Self.makeRecordingHint(
+            sourceBadge: currentSourceBadge,
+            providerLabel: currentLiveProviderLabel,
+            handsFree: handsFree,
+            hasLiveTranscript: !liveTranscriptLabel.isHidden
+        )
         presentPanel()
     }
 
@@ -453,9 +457,11 @@ final class RecordingHUD {
         primaryLabel.isHidden = false
         primaryLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         primaryLabel.textColor = .secondaryLabelColor
-        primaryLabel.stringValue = makeLiveRecordingHint(
+        primaryLabel.stringValue = Self.makeRecordingHint(
+            sourceBadge: currentSourceBadge,
             providerLabel: currentLiveProviderLabel ?? providerLabel,
-            handsFree: handsFree
+            handsFree: handsFree,
+            hasLiveTranscript: true
         )
 
         liveTranscriptLabel.stringValue = fitted
@@ -531,6 +537,7 @@ final class RecordingHUD {
 
         sessionMaxLiveWidth = 0
         currentLiveProviderLabel = nil
+        currentSourceBadge = nil
         liveTranscriptLabel.stringValue = ""
         liveTranscriptLabel.isHidden = true
 
@@ -572,6 +579,7 @@ final class RecordingHUD {
         visibilityGeneration &+= 1
         sessionMaxLiveWidth = 0
         currentLiveProviderLabel = nil
+        currentSourceBadge = nil
         liveTranscriptLabel.stringValue = ""
         liveTranscriptLabel.isHidden = true
         spinner.stopAnimation(nil)
@@ -579,12 +587,45 @@ final class RecordingHUD {
         panel.orderOut(nil)
     }
 
-    private func makeLiveRecordingHint(providerLabel: String?, handsFree: Bool) -> String {
-        let modeText = handsFree ? "免提中 · Esc" : "松开结束 · Esc"
-        if let provider = providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !provider.isEmpty {
-            return "\(provider) · \(modeText)"
+    private static func normalizedSourceBadge(_ badge: String?) -> String? {
+        guard let raw = badge?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
         }
-        return modeText
+        return raw
+    }
+
+    /// 生成录音阶段 HUD 提示文案（纯静态方法，便于单元测试；键盘听写时 `sourceBadge == nil` 保持原样）
+    static func makeRecordingHint(
+        sourceBadge: String?,
+        providerLabel: String?,
+        handsFree: Bool,
+        hasLiveTranscript: Bool
+    ) -> String {
+        let badge = normalizedSourceBadge(sourceBadge)
+        let provider = providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasProvider = (provider?.isEmpty == false)
+
+        if let badge = badge {
+            if hasLiveTranscript {
+                let modeText = handsFree ? "免提中 · Esc" : "松开上屏 · Esc"
+                if hasProvider, let p = provider {
+                    return "\(badge) · \(p) · \(modeText)"
+                }
+                return "\(badge) · \(modeText)"
+            } else {
+                let modeText = handsFree ? "免提中 · Esc 取消" : "松开上屏 · Esc 取消"
+                return "\(badge) · \(modeText)"
+            }
+        }
+
+        if hasLiveTranscript {
+            let modeText = handsFree ? "免提中 · Esc" : "松开结束 · Esc"
+            if hasProvider, let p = provider {
+                return "\(p) · \(modeText)"
+            }
+            return modeText
+        }
+        return handsFree ? "免提中 · 再按结束 · Esc 取消" : "松开结束 · Esc 取消"
     }
 
     private func configureToastIcon(style: HUDToastStyle) {

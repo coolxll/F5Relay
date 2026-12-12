@@ -4,6 +4,134 @@ import Cocoa
 import Carbon.HIToolbox
 import os.log
 
+struct RemoteTriggerConfig: Equatable {
+    let enabled: Bool
+    let key: RemoteTriggerKey
+    let requireSyntheticMarker: Bool
+    let eventUserData: Int64
+
+    static let disabled = RemoteTriggerConfig(
+        enabled: false,
+        key: .rightOption,
+        requireSyntheticMarker: true,
+        eventUserData: 0x5849414F
+    )
+}
+
+struct RemoteTriggerSessionState: Equatable {
+    var isDown: Bool = false
+    var activeKey: RemoteTriggerKey? = nil
+    var requireSyntheticMarker: Bool = true
+    var eventUserData: Int64 = 0x5849414F
+}
+
+enum RemoteTriggerMatchAction: Equatable {
+    case passThrough
+    case swallowNoOp
+    case triggerDown
+    case triggerUp
+}
+
+enum RemoteTriggerMatcher {
+    /// 纯静态无副作用分类器，供 CGEventTap 热路径与单元测试共用。
+    /// 支持 `.keyDown` / `.keyUp` / `.flagsChanged`，确保：
+    /// 1) 开启 `requireSyntheticMarker` 时，物理 Mac 键盘 (`userData == 0`) 绝对原样放行；
+    /// 2) 即使按键按住期间配置或模式变更，配对松开事件仍能干净收尾并吞掉；
+    /// 3) 同一按压同时产生 `.flagsChanged` 与 `.keyDown`/`.keyUp` 时自动去重。
+    static func classify(
+        eventType: CGEventType,
+        keyCode: Int64,
+        rawFlags: UInt64,
+        eventSourceUserData: Int64,
+        isAutorepeat: Bool,
+        operatingMode: OperatingMode,
+        config: RemoteTriggerConfig,
+        state: RemoteTriggerSessionState
+    ) -> (action: RemoteTriggerMatchAction, nextState: RemoteTriggerSessionState) {
+        guard eventType == .keyDown || eventType == .keyUp || eventType == .flagsChanged else {
+            return (.passThrough, state)
+        }
+
+        // 已处于吞掉按下态：即使配置/模式中途变更，仍优先匹配对应松开事件以保证干净收尾
+        // 注意：F13 与本机物理麦克风键 (HIDMappingManager -> kVK_F13) 共用键码，无论配置如何都强制校验合成标记
+        if state.isDown {
+            let heldKey = state.activeKey ?? config.key
+            guard keyCode == heldKey.keyCode else {
+                return (.passThrough, state)
+            }
+            let mustMatchMarker = state.requireSyntheticMarker || (heldKey == .f13)
+            if mustMatchMarker && eventSourceUserData != state.eventUserData {
+                return (.passThrough, state)
+            }
+
+            switch eventType {
+            case .keyUp:
+                return (.triggerUp, RemoteTriggerSessionState())
+            case .keyDown:
+                return (.swallowNoOp, state)
+            case .flagsChanged:
+                guard heldKey.isModifier else {
+                    return (.passThrough, state)
+                }
+                if !isModifierPressed(rawFlags: rawFlags, key: heldKey) {
+                    return (.triggerUp, RemoteTriggerSessionState())
+                }
+                return (.swallowNoOp, state)
+            default:
+                return (.passThrough, state)
+            }
+        }
+
+        // 空闲态：仅在 ASR 模式且启用远程触发时匹配
+        guard operatingMode == .asr, config.enabled else {
+            return (.passThrough, state)
+        }
+        guard keyCode == config.key.keyCode else {
+            return (.passThrough, state)
+        }
+        let mustMatchMarker = config.requireSyntheticMarker || (config.key == .f13)
+        if mustMatchMarker && eventSourceUserData != config.eventUserData {
+            return (.passThrough, state)
+        }
+
+        let nextDownState = RemoteTriggerSessionState(
+            isDown: true,
+            activeKey: config.key,
+            requireSyntheticMarker: mustMatchMarker,
+            eventUserData: config.eventUserData
+        )
+
+        switch eventType {
+        case .keyDown:
+            if isAutorepeat {
+                return (.swallowNoOp, state)
+            }
+            return (.triggerDown, nextDownState)
+        case .keyUp:
+            // 孤立匹配的远程松开事件：吞掉防泄露至其他应用
+            return (.swallowNoOp, state)
+        case .flagsChanged:
+            guard config.key.isModifier else {
+                return (.passThrough, state)
+            }
+            if isModifierPressed(rawFlags: rawFlags, key: config.key) {
+                return (.triggerDown, nextDownState)
+            }
+            return (.swallowNoOp, state)
+        default:
+            return (.passThrough, state)
+        }
+    }
+
+    static func isModifierPressed(rawFlags: UInt64, key: RemoteTriggerKey) -> Bool {
+        if key.modifierGroupSideMasks != 0 && (rawFlags & key.modifierGroupSideMasks) != 0 {
+            return (rawFlags & key.deviceSideMask) != 0
+        }
+        let eventFlags = CGEventFlags(rawValue: rawFlags)
+        return !key.modifierFlag.isEmpty && eventFlags.contains(key.modifierFlag)
+    }
+}
+
 final class KeyInterceptor {
     static let shared = KeyInterceptor()
 
@@ -15,6 +143,7 @@ final class KeyInterceptor {
 
     static let rawF5PassThroughKey = "isRawF5PassThrough"
     private var _isRawF5PassThrough: Bool = true
+    private var _remoteTriggerConfig: RemoteTriggerConfig = .disabled
     private let configLock = NSLock()
 
     // 供 handleEvent 在 O(1) 非阻塞路径检查当前是否处于活跃听写会话
@@ -26,11 +155,14 @@ final class KeyInterceptor {
     private var swallowedF5Down: Bool = false
     private var passedThroughF5Down: Bool = false
     private var swallowedEscapeDown: Bool = false
+    private var remoteTriggerState = RemoteTriggerSessionState()
 
     // 在线 ASR 模式异步回调（始终通过主队列异步派发，严禁阻塞 CGEventTap）
     var onASRTriggerKeyDown: ((TimeInterval) -> Void)?
     var onASRTriggerKeyUp: ((TimeInterval) -> Void)?
     var onASRCancelKeyDown: (() -> Void)?
+    var onRemoteTriggerKeyDown: ((TimeInterval) -> Void)?
+    var onRemoteTriggerKeyUp: ((TimeInterval) -> Void)?
 
     var isVoiceSessionActive: Bool {
         sessionLock.lock()
@@ -66,15 +198,37 @@ final class KeyInterceptor {
         }
     }
 
+    private var remoteTriggerConfigSnapshot: RemoteTriggerConfig {
+        configLock.lock()
+        defer { configLock.unlock() }
+        return _remoteTriggerConfig
+    }
+
     /// 从统一外部配置重新同步内存态（不阻塞 EventTap）
     func syncFromConfig() {
-        let val = ASRConfig.shared.snapshot().isRawF5PassThrough
+        let snap = ASRConfig.shared.snapshot()
+        let val = snap.isRawF5PassThrough
+        let remoteCfg = RemoteTriggerConfig(
+            enabled: snap.remoteTriggerEnabled,
+            key: snap.remoteTriggerKey,
+            requireSyntheticMarker: snap.remoteTriggerRequireSyntheticMarker,
+            eventUserData: snap.remoteTriggerEventUserData
+        )
         configLock.lock()
-        let changed = (_isRawF5PassThrough != val)
+        let f5Changed = (_isRawF5PassThrough != val)
+        let remoteChanged = (_remoteTriggerConfig != remoteCfg)
         _isRawF5PassThrough = val
+        _remoteTriggerConfig = remoteCfg
         configLock.unlock()
-        if changed {
+        if f5Changed {
             log("[KeyInterceptor] 配置已重新载入，原始 F5 穿透: \(val ? "开启 (穿透放行)" : "关闭 (拦截中继)")")
+        }
+        if remoteChanged {
+            let effectiveRequireMarker = remoteCfg.requireSyntheticMarker || (remoteCfg.key == .f13)
+            let markerDesc = effectiveRequireMarker
+                ? String(format: "0x%llX", UInt64(bitPattern: remoteCfg.eventUserData))
+                : "不限"
+            log("[KeyInterceptor] 远程麦触发配置已同步: enabled=\(remoteCfg.enabled), key=\(remoteCfg.key.rawValue)(\(remoteCfg.key.keyCode)), marker=\(markerDesc)")
         }
     }
 
@@ -97,7 +251,14 @@ final class KeyInterceptor {
     private let logQueue = DispatchQueue(label: "com.lynn.F5Relay.logQueue", qos: .utility)
 
     private init() {
-        self._isRawF5PassThrough = ASRConfig.shared.snapshot().isRawF5PassThrough
+        let snap = ASRConfig.shared.snapshot()
+        self._isRawF5PassThrough = snap.isRawF5PassThrough
+        self._remoteTriggerConfig = RemoteTriggerConfig(
+            enabled: snap.remoteTriggerEnabled,
+            key: snap.remoteTriggerKey,
+            requireSyntheticMarker: snap.remoteTriggerRequireSyntheticMarker,
+            eventUserData: snap.remoteTriggerEventUserData
+        )
     }
 
     /// 异步非阻塞写日志，避免在 Tap 核心回调内发生同步文件 I/O 导致超时被系统 Disable
@@ -127,7 +288,9 @@ final class KeyInterceptor {
             return false
         }
 
-        let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        let mask = (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
+            | (1 << CGEventType.flagsChanged.rawValue)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
 
         // 优先使用 .cghidEventTap，在事件进入 WindowServer 最前沿拦截
@@ -170,12 +333,17 @@ final class KeyInterceptor {
         self.swallowedF5Down = false
         self.passedThroughF5Down = false
         self.swallowedEscapeDown = false
+        self.remoteTriggerState = RemoteTriggerSessionState()
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, validTap, 0)
         self.runLoopSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: validTap, enable: true)
         let modeDesc = ASRConfig.shared.operatingMode.displayName
-        log("[KeyInterceptor] 拦截器已成功启动！模式: \(modeDesc)；物理麦克风键 (F13/105) 监听中；原始 F5 (96) 穿透状态: \(isRawF5PassThrough ? "开启 (放行)" : "关闭 (拦截)")")
+        let remoteCfg = remoteTriggerConfigSnapshot
+        let remoteDesc = remoteCfg.enabled
+            ? "开启 (\(remoteCfg.key.rawValue)/\(remoteCfg.key.keyCode), marker=\(remoteCfg.requireSyntheticMarker ? "strict" : "any"))"
+            : "关闭"
+        log("[KeyInterceptor] 拦截器已成功启动！模式: \(modeDesc)；物理麦克风键 (F13/105) 监听中；原始 F5 (96) 穿透状态: \(isRawF5PassThrough ? "开启 (放行)" : "关闭 (拦截)")；远程麦触发: \(remoteDesc)")
         return isRunning
     }
 
@@ -192,6 +360,7 @@ final class KeyInterceptor {
         swallowedF5Down = false
         passedThroughF5Down = false
         swallowedEscapeDown = false
+        remoteTriggerState = RemoteTriggerSessionState()
         // 等待排队中的按键事件执行完毕，防止退出或停止时残留按下状态的修饰键
         dispatchQueue.sync {}
         log("[KeyInterceptor] 键盘拦截器已停止")
@@ -235,6 +404,48 @@ final class KeyInterceptor {
 
         guard isEnabled else {
             return Unmanaged.passUnretained(event)
+        }
+
+        if type == .keyDown || type == .keyUp || type == .flagsChanged {
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            let mode = ASRConfig.shared.operatingMode
+            let remoteCfg = remoteTriggerConfigSnapshot
+
+            // 远程麦触发键分类（O(1) 非阻塞）：处理 .keyDown / .keyUp / .flagsChanged
+            if remoteCfg.enabled || remoteTriggerState.isDown {
+                let userData = event.getIntegerValueField(.eventSourceUserData)
+                let isRepeat = (type == .keyDown) && (event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
+                let match = RemoteTriggerMatcher.classify(
+                    eventType: type,
+                    keyCode: keyCode,
+                    rawFlags: event.flags.rawValue,
+                    eventSourceUserData: userData,
+                    isAutorepeat: isRepeat,
+                    operatingMode: mode,
+                    config: remoteCfg,
+                    state: remoteTriggerState
+                )
+                remoteTriggerState = match.nextState
+
+                switch match.action {
+                case .passThrough:
+                    break
+                case .swallowNoOp:
+                    return nil
+                case .triggerDown:
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onRemoteTriggerKeyDown?(uptime)
+                    }
+                    return nil
+                case .triggerUp:
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onRemoteTriggerKeyUp?(uptime)
+                    }
+                    return nil
+                }
+            }
         }
 
         if type == .keyDown || type == .keyUp {
