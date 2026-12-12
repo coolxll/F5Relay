@@ -2,6 +2,8 @@
 
 专为 macOS 打造的原生轻量级「闪电说」风格在线语音听写工具，同时完整保留 v1.0 的 **微信输入法 `Fn+Space` 免提中继** 作为可一键切换的回退模式。
 
+> **配套语音后端**：开箱即用对接自建多后端语音服务 [**asr-hub**](https://github.com/coolxll/asr-hub)（支持实时流式字幕 `WS /ws/transcribe`、多引擎自动回退与服务端 LLM 润色），同时也支持任意 **OpenAI 兼容** `/v1/audio/transcriptions` 与 `/v1/chat/completions` 接口独立运行。
+
 ---
 
 ## 核心特性
@@ -29,7 +31,7 @@
 
 ### 3. 在线后端与 LLM 润色（服务端 + 客户端直连）
 
-* **`asr-hub` 自建多后端服务（默认）**：
+* **[`asr-hub`](https://github.com/coolxll/asr-hub) 配套多后端服务（默认）**：
   * 默认地址：`http://127.0.0.1:8765`
   * 支持识别引擎：`auto`（默认）、`doubao`、`wetype`、`qwen`、`local_sensevoice`
   * 支持自动检测 `/health` 连通性与 `/api/config` 服务端 LLM 配置状态，并在菜单栏与设置窗口中直接查看、修改并同步保存至 `asr-hub`。
