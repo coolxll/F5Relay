@@ -1,35 +1,145 @@
 import Cocoa
 
-private final class FlippedContentView: NSView {
+private final class FlippedClipDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
+private final class FullWidthStackView: NSStackView {
+    private var trailingConstraints: [ObjectIdentifier: NSLayoutConstraint] = [:]
+    private var hiddenObservations: [ObjectIdentifier: NSKeyValueObservation] = [:]
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        orientation = .vertical
+        alignment = .leading
+        distribution = .fill
+        detachesHiddenViews = true
+    }
+
+    convenience init(arrangedViews: [NSView]) {
+        self.init(frame: .zero)
+        for view in arrangedViews {
+            addArrangedSubview(view)
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func addArrangedSubview(_ view: NSView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        let key = ObjectIdentifier(view)
+        hiddenObservations[key] = view.observe(\.isHidden, options: [.new]) { [weak self, weak view] _, _ in
+            guard let self, let view else { return }
+            if view.isHidden {
+                self.unpinChildTrailing(view)
+            } else if view.superview === self {
+                self.pinChildTrailing(view)
+            }
+        }
+        super.addArrangedSubview(view)
+        if view.superview === self && !view.isHidden {
+            pinChildTrailing(view)
+        }
+    }
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        if arrangedSubviews.contains(subview) && !subview.isHidden {
+            pinChildTrailing(subview)
+        }
+    }
+
+    override func willRemoveSubview(_ subview: NSView) {
+        unpinChildTrailing(subview)
+        super.willRemoveSubview(subview)
+    }
+
+    private func pinChildTrailing(_ view: NSView) {
+        let key = ObjectIdentifier(view)
+        if let existing = trailingConstraints[key], existing.isActive {
+            return
+        }
+        let constraint = view.trailingAnchor.constraint(equalTo: trailingAnchor)
+        constraint.priority = NSLayoutConstraint.Priority(999)
+        constraint.isActive = true
+        trailingConstraints[key] = constraint
+    }
+
+    private func unpinChildTrailing(_ view: NSView) {
+        let key = ObjectIdentifier(view)
+        if let existing = trailingConstraints.removeValue(forKey: key) {
+            existing.isActive = false
+        }
+    }
+}
+
 final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
+    private enum SettingsTab: Int, CaseIterable {
+        case asr = 0
+        case llm = 1
+        case general = 2
+        case plugins = 3
+
+        var title: String {
+            switch self {
+            case .asr:
+                return "语音识别"
+            case .llm:
+                return "LLM 润色"
+            case .general:
+                return "听写常规"
+            case .plugins:
+                return "扩展插件"
+            }
+        }
+
+        var identifier: String {
+            switch self {
+            case .asr:
+                return "asr"
+            case .llm:
+                return "llm"
+            case .general:
+                return "general"
+            case .plugins:
+                return "plugins"
+            }
+        }
+    }
+
+    // 顶部导航与异常配置告警
+    private var tabSegment: NSSegmentedControl!
+    private var tabView: NSTabView!
+    private var tabScrollViews: [NSScrollView] = []
+    private var corruptedConfigBannerBox: NSBox!
     private var corruptedConfigBannerLabel: NSTextField!
-    private var corruptedConfigBannerRow: NSStackView!
 
+    // MARK: - Tab 1: 语音识别
     private var backendSegment: NSSegmentedControl!
-
-    // asr-hub 配置区
-    private var asrHubURLField: NSTextField!
-    private var providerPopup: NSPopUpButton!
+    private var healthStatusRow: NSStackView!
     private var testHealthButton: NSButton!
     private var healthStatusLabel: NSTextField!
+    private var openAIHealthHintRow: NSStackView!
 
-    // OpenAI 兼容 ASR 配置区
+    private var asrHubCard: NSBox!
+    private var asrHubURLField: NSTextField!
+    private var providerPopup: NSPopUpButton!
+
+    private var openAICard: NSBox!
     private var openAIURLField: NSTextField!
     private var openAIModelField: NSTextField!
     private var openAIAPIKeyField: NSSecureTextField!
 
-    // LLM 润色配置区
+    // MARK: - Tab 2: LLM 润色
     private var polishCheckbox: NSButton!
     private var llmSourceSegment: NSSegmentedControl!
     private var llmBackendHintLabel: NSTextField!
     private var llmBackendHintRow: NSStackView!
-    private var llmLiveStatusLabel: NSTextField!
 
-    // asr-hub 服务端 LLM 子面板
-    private var serverLLMContainer: NSStackView!
+    private var serverLLMCard: NSBox!
+    private var llmLiveStatusLabel: NSTextField!
     private var serverLLMEnabledCheckbox: NSButton!
     private var serverLLMBaseURLField: NSTextField!
     private var serverLLMModelField: NSTextField!
@@ -38,19 +148,23 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     private var syncServerLLMButton: NSButton!
     private var serverLLMSyncStatusLabel: NSTextField!
 
-    // 客户端直连 LLM 子面板
-    private var clientLLMContainer: NSStackView!
+    private var clientLLMCard: NSBox!
     private var clientLLMBaseURLField: NSTextField!
     private var clientLLMModelField: NSTextField!
     private var clientLLMAPIKeyField: NSSecureTextField!
+    private var clientLLMSystemPromptTextView: NSTextView!
     private var testClientLLMButton: NSButton!
     private var clientLLMTestStatusLabel: NSTextField!
 
-    // 通用参数
+    // MARK: - Tab 3: 听写常规
+    private var livePreviewCheckbox: NSButton!
+    private var soundFeedbackCheckbox: NSButton!
+    private var rawF5PassThroughCheckbox: NSButton!
     private var holdThresholdField: NSTextField!
     private var baseTimeoutField: NSTextField!
+    private var keyboardAvoidRemoteMicCheckbox: NSButton!
 
-    // 扩展插件（按需启用）
+    // MARK: - Tab 4: 扩展插件
     #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
     private static let xiaomiPluginID = "xiaomi-remote"
     private var xiaomiDirectBLEEnabledCheckbox: NSButton!
@@ -66,21 +180,20 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     private var xiaomiMenuActionPopup: NSPopUpButton!
     #endif
 
-    // 外部虚拟麦触发插件 (SayAll / 虚拟麦)
     private var remoteTriggerEnabledCheckbox: NSButton!
     private var remoteCardStatusLabel: NSTextField!
     private var remoteMicDetailContainer: NSStackView!
     private var remoteTriggerKeyPopup: NSPopUpButton!
     private var remoteRequireMarkerCheckbox: NSButton!
+    private var remoteRequireMarkerHintLabel: NSTextField!
     private var remoteInputDevicePopup: NSPopUpButton!
     private var refreshAudioDevicesButton: NSButton!
     private var remoteInputDeviceField: NSTextField!
     private var remoteTailDrainField: NSTextField!
-    private var keyboardAvoidRemoteMicCheckbox: NSButton!
 
     private static let customRemoteDeviceSentinel = "__CUSTOM_REMOTE_DEVICE__"
 
-    // 底部区域
+    // MARK: - 底部操作区
     private var errorLabel: NSTextField!
     private var saveButton: NSButton!
 
@@ -90,6 +203,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     private var windowSessionGeneration: UInt64 = 0
     private var refreshGeneration: UInt64 = 0
     private var syncGeneration: UInt64 = 0
+    private var clientLLMTestGeneration: UInt64 = 0
     private var loadedSnapshot: ASRConfigSnapshot?
     private var fetchedServerLLMConfig: ASRHubLLMServerConfig?
     private var didUserEditServerLLMFields = false
@@ -100,8 +214,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     private var activeSyncTask: URLSessionDataTask?
     private var activeClientLLMTestTask: URLSessionDataTask?
 
-    private let labelColumnWidth: CGFloat = 96
-    private let controlColumnWidth: CGFloat = 414
+    private let labelColumnWidth: CGFloat = 112
 
     init(
         onSaved: (() -> Void)?,
@@ -111,13 +224,13 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         self.onServerLLMConfigUpdated = onServerLLMConfigUpdated
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 580, height: 680),
+            contentRect: NSRect(x: 0, y: 0, width: 660, height: 560),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "F5Relay 在线语音与 LLM 润色设置"
-        window.minSize = NSSize(width: 560, height: 520)
+        window.title = "F5Relay 设置"
+        window.minSize = NSSize(width: 600, height: 480)
         window.isReleasedWhenClosed = false
         window.center()
 
@@ -140,7 +253,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         KeyInterceptor.shared.syncFromConfig()
         loadFromConfig()
 
-        errorLabel.stringValue = ""
+        setErrorMessage(nil)
         healthStatusLabel.stringValue = ""
         healthStatusLabel.toolTip = nil
         serverLLMSyncStatusLabel.stringValue = ""
@@ -161,6 +274,11 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         testHealthButton.isEnabled = true
         testClientLLMButton.isEnabled = true
         refreshPluginStatuses()
+
+        for scrollView in tabScrollViews {
+            scrollView.contentView.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
 
         window?.center()
         NSApp.activate(ignoringOtherApps: true)
@@ -193,6 +311,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     private func cancelActiveRequests() {
         refreshGeneration &+= 1
         syncGeneration &+= 1
+        clientLLMTestGeneration &+= 1
         activeHealthTask?.cancel()
         activeHealthTask = nil
         activeFetchConfigTask?.cancel()
@@ -203,187 +322,317 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         activeClientLLMTestTask = nil
     }
 
+    private func selectTab(_ tab: SettingsTab) {
+        tabSegment.selectedSegment = tab.rawValue
+        tabView.selectTabViewItem(at: tab.rawValue)
+    }
+
+    // MARK: - UI Construction
+
     private func buildUI(in window: NSWindow) {
         let content = NSView(frame: window.contentRect(forFrameRect: window.frame))
         window.contentView = content
 
-        // 可滚动主体，避免任意屏幕高度或长文案造成重叠/截断
-        let scrollView = NSScrollView()
-        scrollView.translatesAutoresizingMaskIntoConstraints = false
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.borderType = .noBorder
-        scrollView.drawsBackground = false
+        // MARK: 顶部导航栏 + 损坏告警条
+        tabSegment = NSSegmentedControl(
+            labels: SettingsTab.allCases.map(\.title),
+            trackingMode: .selectOne,
+            target: self,
+            action: #selector(tabSelectionChanged)
+        )
+        tabSegment.segmentStyle = .rounded
+        tabSegment.segmentDistribution = .fillEqually
+        tabSegment.selectedSegment = SettingsTab.asr.rawValue
+        tabSegment.translatesAutoresizingMaskIntoConstraints = false
 
-        let docView = FlippedContentView()
-        docView.translatesAutoresizingMaskIntoConstraints = false
+        let tabBarRow = NSView()
+        tabBarRow.translatesAutoresizingMaskIntoConstraints = false
+        tabBarRow.addSubview(tabSegment)
+        NSLayoutConstraint.activate([
+            tabSegment.centerXAnchor.constraint(equalTo: tabBarRow.centerXAnchor),
+            tabSegment.topAnchor.constraint(equalTo: tabBarRow.topAnchor),
+            tabSegment.bottomAnchor.constraint(equalTo: tabBarRow.bottomAnchor),
+            tabSegment.widthAnchor.constraint(greaterThanOrEqualToConstant: 420),
+            tabSegment.leadingAnchor.constraint(greaterThanOrEqualTo: tabBarRow.leadingAnchor),
+            tabSegment.trailingAnchor.constraint(lessThanOrEqualTo: tabBarRow.trailingAnchor)
+        ])
 
-        let rootStack = NSStackView()
-        rootStack.orientation = .vertical
-        rootStack.alignment = .leading
-        rootStack.spacing = 10
-        rootStack.detachesHiddenViews = true
-        rootStack.edgeInsets = NSEdgeInsets(top: 16, left: 20, bottom: 16, right: 20)
-        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        corruptedConfigBannerLabel = makeWrappingLabel(
+            text: "⚠️ 配置文件存在语法错误，已暂停自动写入（点击左下角「打开配置文件」修复，或点保存先备份 .bak 后覆盖）",
+            fontSize: 12,
+            weight: .medium,
+            color: .systemRed
+        )
+        corruptedConfigBannerBox = NSBox()
+        corruptedConfigBannerBox.boxType = .custom
+        corruptedConfigBannerBox.cornerRadius = 8
+        corruptedConfigBannerBox.borderWidth = 1
+        corruptedConfigBannerBox.borderColor = NSColor.systemRed.withAlphaComponent(0.35)
+        corruptedConfigBannerBox.fillColor = NSColor.systemRed.withAlphaComponent(0.08)
+        corruptedConfigBannerBox.contentViewMargins = .zero
+        corruptedConfigBannerBox.translatesAutoresizingMaskIntoConstraints = false
+        corruptedConfigBannerBox.isHidden = true
+        if let bannerContent = corruptedConfigBannerBox.contentView {
+            bannerContent.addSubview(corruptedConfigBannerLabel)
+            NSLayoutConstraint.activate([
+                corruptedConfigBannerLabel.leadingAnchor.constraint(equalTo: bannerContent.leadingAnchor, constant: 12),
+                corruptedConfigBannerLabel.trailingAnchor.constraint(equalTo: bannerContent.trailingAnchor, constant: -12),
+                corruptedConfigBannerLabel.topAnchor.constraint(equalTo: bannerContent.topAnchor, constant: 8),
+                corruptedConfigBannerLabel.bottomAnchor.constraint(equalTo: bannerContent.bottomAnchor, constant: -8)
+            ])
+        }
 
-        docView.addSubview(rootStack)
-        scrollView.documentView = docView
+        let headerStack = FullWidthStackView(arrangedViews: [tabBarRow, corruptedConfigBannerBox])
+        headerStack.spacing = 10
+        headerStack.translatesAutoresizingMaskIntoConstraints = false
 
-        // 底部固定操作栏
+        let headerSeparator = NSBox()
+        headerSeparator.boxType = .separator
+        headerSeparator.translatesAutoresizingMaskIntoConstraints = false
+
+        // MARK: 中间 4-Tab 内容区
+        tabView = NSTabView()
+        tabView.tabViewType = .noTabsNoBorder
+        tabView.drawsBackground = false
+        tabView.translatesAutoresizingMaskIntoConstraints = false
+        tabScrollViews = []
+
+        addTab(.asr, to: tabView) { stack in
+            self.buildASRTab(into: stack)
+        }
+        addTab(.llm, to: tabView) { stack in
+            self.buildLLMTab(into: stack)
+        }
+        addTab(.general, to: tabView) { stack in
+            self.buildGeneralTab(into: stack)
+        }
+        addTab(.plugins, to: tabView) { stack in
+            self.buildPluginsTab(into: stack)
+        }
+        tabView.selectTabViewItem(at: SettingsTab.asr.rawValue)
+
+        // MARK: 底部固定操作栏
         let footerSeparator = NSBox()
         footerSeparator.boxType = .separator
         footerSeparator.translatesAutoresizingMaskIntoConstraints = false
 
-        errorLabel = NSTextField(labelWithString: "")
-        errorLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        errorLabel.textColor = .systemRed
-        errorLabel.lineBreakMode = .byWordWrapping
-        errorLabel.maximumNumberOfLines = 2
-        errorLabel.preferredMaxLayoutWidth = 530
-
-        let resetButton = NSButton(title: "恢复默认", target: self, action: #selector(resetDefaults))
-        resetButton.bezelStyle = .rounded
+        errorLabel = makeWrappingLabel(text: "", fontSize: 12, weight: .medium, color: .systemRed)
+        errorLabel.isHidden = true
 
         let openConfigButton = NSButton(title: "打开配置文件", target: self, action: #selector(openConfigFileClicked))
         openConfigButton.bezelStyle = .rounded
         openConfigButton.toolTip = "~/.config/f5relay/config.json"
 
+        let resetButton = NSButton(title: "恢复默认", target: self, action: #selector(resetDefaults))
+        resetButton.bezelStyle = .rounded
+
         let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
 
         let cancelButton = NSButton(title: "取消", target: self, action: #selector(cancelClicked))
         cancelButton.bezelStyle = .rounded
         cancelButton.keyEquivalent = "\u{1b}"
 
-        saveButton = NSButton(title: "保存", target: self, action: #selector(saveClicked))
+        saveButton = NSButton(title: "保存并生效", target: self, action: #selector(saveClicked))
         saveButton.bezelStyle = .rounded
         saveButton.keyEquivalent = "\r"
 
-        let buttonRow = NSStackView(views: [resetButton, openConfigButton, spacer, cancelButton, saveButton])
+        let buttonRow = NSStackView(views: [openConfigButton, resetButton, spacer, cancelButton, saveButton])
         buttonRow.orientation = .horizontal
+        buttonRow.distribution = .fill
         buttonRow.spacing = 8
         buttonRow.alignment = .centerY
         buttonRow.translatesAutoresizingMaskIntoConstraints = false
 
-        let footerStack = NSStackView(views: [errorLabel, buttonRow])
-        footerStack.orientation = .vertical
-        footerStack.alignment = .leading
-        footerStack.spacing = 6
-        footerStack.edgeInsets = NSEdgeInsets(top: 10, left: 20, bottom: 14, right: 20)
+        let footerStack = FullWidthStackView(arrangedViews: [errorLabel, buttonRow])
+        footerStack.spacing = 8
         footerStack.translatesAutoresizingMaskIntoConstraints = false
 
-        content.addSubview(scrollView)
+        content.addSubview(headerStack)
+        content.addSubview(headerSeparator)
+        content.addSubview(tabView)
         content.addSubview(footerSeparator)
         content.addSubview(footerStack)
 
         NSLayoutConstraint.activate([
-            scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            scrollView.topAnchor.constraint(equalTo: content.topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: footerSeparator.topAnchor),
+            headerStack.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            headerStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            headerStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
 
-            docView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
-            docView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
-            docView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
-            docView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+            headerSeparator.topAnchor.constraint(equalTo: headerStack.bottomAnchor, constant: 12),
+            headerSeparator.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            headerSeparator.trailingAnchor.constraint(equalTo: content.trailingAnchor),
 
-            rootStack.leadingAnchor.constraint(equalTo: docView.leadingAnchor),
-            rootStack.trailingAnchor.constraint(equalTo: docView.trailingAnchor),
-            rootStack.topAnchor.constraint(equalTo: docView.topAnchor),
-            rootStack.bottomAnchor.constraint(equalTo: docView.bottomAnchor),
+            tabView.topAnchor.constraint(equalTo: headerSeparator.bottomAnchor),
+            tabView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            tabView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            tabView.bottomAnchor.constraint(equalTo: footerSeparator.topAnchor),
 
             footerSeparator.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             footerSeparator.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            footerSeparator.bottomAnchor.constraint(equalTo: footerStack.topAnchor),
+            footerSeparator.bottomAnchor.constraint(equalTo: footerStack.topAnchor, constant: -10),
 
-            footerStack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            footerStack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            footerStack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            footerStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            footerStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            footerStack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14)
+        ])
+    }
 
-            buttonRow.widthAnchor.constraint(equalTo: footerStack.widthAnchor, constant: -40)
+    private func addTab(
+        _ tab: SettingsTab,
+        to tabView: NSTabView,
+        populate: (NSStackView) -> Void
+    ) {
+        let container = NSView()
+
+        let scrollView = NSScrollView()
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+
+        let docView = FlippedClipDocumentView()
+        docView.translatesAutoresizingMaskIntoConstraints = false
+
+        let stackView = FullWidthStackView()
+        stackView.spacing = 14
+        stackView.translatesAutoresizingMaskIntoConstraints = false
+
+        docView.addSubview(stackView)
+        scrollView.documentView = docView
+        container.addSubview(scrollView)
+
+        NSLayoutConstraint.activate([
+            scrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: container.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+
+            docView.leadingAnchor.constraint(equalTo: scrollView.contentView.leadingAnchor),
+            docView.topAnchor.constraint(equalTo: scrollView.contentView.topAnchor),
+            docView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
+
+            stackView.topAnchor.constraint(equalTo: docView.topAnchor, constant: 16),
+            stackView.bottomAnchor.constraint(equalTo: docView.bottomAnchor, constant: -20),
+            stackView.leadingAnchor.constraint(equalTo: docView.leadingAnchor, constant: 20),
+            stackView.trailingAnchor.constraint(equalTo: docView.trailingAnchor, constant: -20)
         ])
 
-        // MARK: - 0. 损坏配置文件告警条
-        corruptedConfigBannerLabel = makeWrappingLabel(
-            fontSize: 12,
-            color: .systemRed,
-            maxWidth: labelColumnWidth + 10 + controlColumnWidth
-        )
-        corruptedConfigBannerLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        corruptedConfigBannerLabel.stringValue = "⚠️ 配置文件语法错误，已暂停自动写入（点击「打开配置文件」修复，或点保存先备份 .bak 后覆盖）"
-        corruptedConfigBannerRow = NSStackView(views: [corruptedConfigBannerLabel])
-        corruptedConfigBannerRow.orientation = .horizontal
-        corruptedConfigBannerRow.alignment = .centerY
-        corruptedConfigBannerRow.isHidden = true
-        rootStack.addArrangedSubview(corruptedConfigBannerRow)
+        populate(stackView)
 
-        // MARK: - 1. ASR 后端选择
+        let item = NSTabViewItem(identifier: tab.identifier)
+        item.label = tab.title
+        item.view = container
+        tabView.addTabViewItem(item)
+        tabScrollViews.append(scrollView)
+    }
+
+    // MARK: - Tab 1: 语音识别
+
+    private func buildASRTab(into stack: NSStackView) {
+        // Card 1: 识别后端与服务状态
+        let (backendCard, backendStack) = makeCard(title: "识别后端与连通性")
+
         backendSegment = NSSegmentedControl(
             labels: ["asr-hub (自建服务)", "OpenAI 兼容接口"],
             trackingMode: .selectOne,
             target: self,
             action: #selector(backendSelectionChanged)
         )
-        rootStack.addArrangedSubview(makeRow(label: "默认 ASR 后端:", control: backendSegment))
+        backendSegment.segmentStyle = .rounded
+        backendStack.addArrangedSubview(makeFormRow(label: "识别后端:", control: backendSegment, expandControl: false))
 
-        // MARK: - 2. asr-hub 语音识别配置
-        rootStack.addArrangedSubview(makeSectionHeader("asr-hub 语音识别配置"))
-
-        asrHubURLField = NSTextField()
-        asrHubURLField.placeholderString = ASRConfig.defaultASRHubBaseURL
-        asrHubURLField.delegate = self
-        rootStack.addArrangedSubview(makeRow(label: "Base URL:", control: asrHubURLField))
-
-        providerPopup = NSPopUpButton()
-        for provider in ASRHubProvider.allCases {
-            providerPopup.addItem(withTitle: provider.displayName)
-            providerPopup.lastItem?.representedObject = provider.rawValue
-        }
-        rootStack.addArrangedSubview(makeRow(label: "识别引擎:", control: providerPopup))
-
-        testHealthButton = NSButton(title: "刷新/检测连通性", target: self, action: #selector(testASRHubHealthClicked))
+        testHealthButton = NSButton(title: "检测连通性", target: self, action: #selector(testASRHubHealthClicked))
         testHealthButton.bezelStyle = .rounded
         testHealthButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         testHealthButton.setContentHuggingPriority(.required, for: .horizontal)
 
         healthStatusLabel = makeTruncatingStatusLabel(fontSize: 12)
 
-        let healthStack = NSStackView(views: [testHealthButton, healthStatusLabel])
-        healthStack.orientation = .horizontal
-        healthStack.spacing = 10
-        healthStack.alignment = .centerY
-        healthStack.translatesAutoresizingMaskIntoConstraints = false
-        healthStack.widthAnchor.constraint(lessThanOrEqualToConstant: controlColumnWidth).isActive = true
-        rootStack.addArrangedSubview(makeIndentedRow(control: healthStack))
+        let healthContent = NSStackView(views: [testHealthButton, healthStatusLabel])
+        healthContent.orientation = .horizontal
+        healthContent.distribution = .fill
+        healthContent.spacing = 10
+        healthContent.alignment = .centerY
+        healthStatusRow = makeFormRow(label: "实时服务状态:", control: healthContent)
+        backendStack.addArrangedSubview(healthStatusRow)
 
-        rootStack.addArrangedSubview(makeSeparator())
+        let openAIHint = makeWrappingLabel(
+            text: "当前已选择 OpenAI 兼容接口直连模式（不依赖 asr-hub 服务）；保存后即可直接听写。",
+            fontSize: 11.5,
+            color: .secondaryLabelColor
+        )
+        openAIHealthHintRow = makeIndentedRow(control: openAIHint)
+        openAIHealthHintRow.isHidden = true
+        backendStack.addArrangedSubview(openAIHealthHintRow)
 
-        // MARK: - 3. OpenAI 兼容 ASR 配置
-        rootStack.addArrangedSubview(makeSectionHeader("OpenAI 兼容语音识别端点 (Whisper / Groq 等)"))
+        stack.addArrangedSubview(backendCard)
+
+        // Card 2a: asr-hub 配置
+        let (hubBox, hubStack) = makeCard(
+            title: "asr-hub 自建服务配置",
+            subtitle: "支持 WS 实时流式字幕（auto / doubao / wetype / qwen）以及服务端集中管理 LLM 润色。"
+        )
+        asrHubCard = hubBox
+
+        asrHubURLField = NSTextField()
+        asrHubURLField.placeholderString = ASRConfig.defaultASRHubBaseURL
+        asrHubURLField.delegate = self
+        hubStack.addArrangedSubview(makeFormRow(label: "Base URL:", control: asrHubURLField))
+
+        providerPopup = NSPopUpButton()
+        for provider in ASRHubProvider.allCases {
+            providerPopup.addItem(withTitle: provider.displayName)
+            providerPopup.lastItem?.representedObject = provider.rawValue
+        }
+        hubStack.addArrangedSubview(makeFormRow(label: "识别引擎:", control: providerPopup))
+
+        stack.addArrangedSubview(asrHubCard)
+
+        // Card 2b: OpenAI 兼容端点配置
+        let (openAIBox, openAIStack) = makeCard(
+            title: "OpenAI 兼容语音识别端点",
+            subtitle: "兼容 Whisper / Groq 等标准 Audio Transcriptions 接口；润色时将自动走客户端直连 LLM。"
+        )
+        openAICard = openAIBox
 
         openAIURLField = NSTextField()
         openAIURLField.placeholderString = ASRConfig.defaultOpenAIEndpointURL
-        rootStack.addArrangedSubview(makeRow(label: "接口 URL:", control: openAIURLField))
+        openAIStack.addArrangedSubview(makeFormRow(label: "Endpoint URL:", control: openAIURLField))
 
         openAIModelField = NSTextField()
         openAIModelField.placeholderString = ASRConfig.defaultOpenAIModel
-        rootStack.addArrangedSubview(makeRow(label: "模型名称:", control: openAIModelField))
+        openAIStack.addArrangedSubview(makeFormRow(label: "Model:", control: openAIModelField))
 
         openAIAPIKeyField = NSSecureTextField()
         openAIAPIKeyField.placeholderString = "可选，留空则不发送 Authorization 头"
-        rootStack.addArrangedSubview(makeRow(label: "API Key:", control: openAIAPIKeyField))
+        openAIStack.addArrangedSubview(makeFormRow(label: "API Key:", control: openAIAPIKeyField))
 
-        rootStack.addArrangedSubview(makeSeparator())
+        stack.addArrangedSubview(openAICard)
+    }
 
-        // MARK: - 4. LLM 润色配置
-        rootStack.addArrangedSubview(makeSectionHeader("LLM 润色配置"))
+    // MARK: - Tab 2: LLM 润色
+
+    private func buildLLMTab(into stack: NSStackView) {
+        // Card 1: 开关与路径
+        let (routeCard, routeStack) = makeCard(title: "润色策略")
 
         polishCheckbox = NSButton(
-            checkboxWithTitle: "启用语音识别后 LLM 润色（去口语词、修正同音字并补全标点）",
+            checkboxWithTitle: "启用 LLM 文本润色",
             target: self,
             action: #selector(polishCheckboxChanged)
         )
-        rootStack.addArrangedSubview(makeIndentedRow(control: polishCheckbox))
+        polishCheckbox.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        routeStack.addArrangedSubview(
+            makeCheckboxBlock(
+                checkbox: polishCheckbox,
+                subtitle: "识别结束后自动去除口语填充词、修正同音错别字并补全标点。"
+            )
+        )
+
+        routeStack.addArrangedSubview(makeDivider())
 
         llmSourceSegment = NSSegmentedControl(
             labels: ["asr-hub 服务端 LLM", "客户端直连 LLM"],
@@ -391,45 +640,54 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             target: self,
             action: #selector(llmSourceChanged)
         )
-        rootStack.addArrangedSubview(makeRow(label: "润色方式:", control: llmSourceSegment))
+        llmSourceSegment.segmentStyle = .rounded
+        routeStack.addArrangedSubview(makeFormRow(label: "润色路径:", control: llmSourceSegment, expandControl: false))
 
-        llmBackendHintLabel = makeWrappingLabel(fontSize: 11.5, color: .secondaryLabelColor)
-        llmBackendHintLabel.stringValue = "提示：OpenAI 兼容语音识别不经过 asr-hub，将自动使用客户端直连 LLM 润色"
+        llmBackendHintLabel = makeWrappingLabel(
+            text: "提示：OpenAI 兼容语音识别不经过 asr-hub，将自动使用客户端直连 LLM 润色。",
+            fontSize: 11.5,
+            color: .secondaryLabelColor
+        )
         llmBackendHintRow = makeIndentedRow(control: llmBackendHintLabel)
         llmBackendHintRow.isHidden = true
-        rootStack.addArrangedSubview(llmBackendHintRow)
+        routeStack.addArrangedSubview(llmBackendHintRow)
 
-        llmLiveStatusLabel = makeWrappingLabel(fontSize: 12, color: .secondaryLabelColor)
-        llmLiveStatusLabel.stringValue = "正在检测 asr-hub 服务端 LLM 状态..."
-        rootStack.addArrangedSubview(makeIndentedRow(control: llmLiveStatusLabel))
+        stack.addArrangedSubview(routeCard)
 
-        // 4a. asr-hub 服务端 LLM 子面板
-        serverLLMContainer = NSStackView()
-        serverLLMContainer.orientation = .vertical
-        serverLLMContainer.alignment = .leading
-        serverLLMContainer.spacing = 8
+        // Card 2a: asr-hub 服务端 LLM
+        let (serverBox, serverStack) = makeCard(title: "asr-hub 服务端 LLM 配置")
+        serverLLMCard = serverBox
+
+        llmLiveStatusLabel = makeWrappingLabel(
+            text: "正在检测 asr-hub 服务端 LLM 状态...",
+            fontSize: 12,
+            color: .secondaryLabelColor
+        )
+        serverStack.addArrangedSubview(llmLiveStatusLabel)
+
+        serverStack.addArrangedSubview(makeDivider())
 
         serverLLMEnabledCheckbox = NSButton(
-            checkboxWithTitle: "服务端启用 LLM (同步自 asr-hub /api/config)",
+            checkboxWithTitle: "服务端启用 LLM（同步自 asr-hub /api/config）",
             target: self,
             action: #selector(serverLLMFieldEdited)
         )
-        serverLLMContainer.addArrangedSubview(makeIndentedRow(control: serverLLMEnabledCheckbox))
+        serverStack.addArrangedSubview(makeIndentedRow(control: serverLLMEnabledCheckbox))
 
         serverLLMBaseURLField = NSTextField()
         serverLLMBaseURLField.placeholderString = ASRConfig.defaultClientLLMBaseURL
         serverLLMBaseURLField.delegate = self
-        serverLLMContainer.addArrangedSubview(makeRow(label: "LLM Base URL:", control: serverLLMBaseURLField))
+        serverStack.addArrangedSubview(makeFormRow(label: "Base URL:", control: serverLLMBaseURLField))
 
         serverLLMModelField = NSTextField()
         serverLLMModelField.placeholderString = ASRConfig.defaultClientLLMModel
         serverLLMModelField.delegate = self
-        serverLLMContainer.addArrangedSubview(makeRow(label: "LLM Model:", control: serverLLMModelField))
+        serverStack.addArrangedSubview(makeFormRow(label: "Model:", control: serverLLMModelField))
 
         serverLLMAPIKeyField = NSSecureTextField()
         serverLLMAPIKeyField.placeholderString = "未读取服务端密钥状态，留空保持不变"
         serverLLMAPIKeyField.delegate = self
-        serverLLMContainer.addArrangedSubview(makeRow(label: "LLM API Key:", control: serverLLMAPIKeyField))
+        serverStack.addArrangedSubview(makeFormRow(label: "API Key:", control: serverLLMAPIKeyField))
 
         refreshServerLLMButton = NSButton(title: "刷新服务端配置", target: self, action: #selector(refreshServerLLMClicked))
         refreshServerLLMButton.bezelStyle = .rounded
@@ -445,108 +703,200 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
         let serverActionRow = NSStackView(views: [refreshServerLLMButton, syncServerLLMButton, serverLLMSyncStatusLabel])
         serverActionRow.orientation = .horizontal
+        serverActionRow.distribution = .fill
         serverActionRow.spacing = 8
         serverActionRow.alignment = .centerY
-        serverActionRow.translatesAutoresizingMaskIntoConstraints = false
-        serverActionRow.widthAnchor.constraint(lessThanOrEqualToConstant: controlColumnWidth).isActive = true
-        serverLLMContainer.addArrangedSubview(makeIndentedRow(control: serverActionRow))
+        serverStack.addArrangedSubview(makeIndentedRow(control: serverActionRow))
 
-        rootStack.addArrangedSubview(serverLLMContainer)
+        stack.addArrangedSubview(serverLLMCard)
 
-        // 4b. 客户端直连 LLM 子面板
-        clientLLMContainer = NSStackView()
-        clientLLMContainer.orientation = .vertical
-        clientLLMContainer.alignment = .leading
-        clientLLMContainer.spacing = 8
+        // Card 2b: 客户端直连 LLM
+        let (clientBox, clientStack) = makeCard(
+            title: "客户端直连 LLM 配置",
+            subtitle: "直接请求 OpenAI 兼容 Chat Completions 接口执行文本润色。"
+        )
+        clientLLMCard = clientBox
 
         clientLLMBaseURLField = NSTextField()
         clientLLMBaseURLField.placeholderString = ASRConfig.defaultClientLLMBaseURL
-        clientLLMContainer.addArrangedSubview(makeRow(label: "LLM Base URL:", control: clientLLMBaseURLField))
+        clientStack.addArrangedSubview(makeFormRow(label: "Base URL:", control: clientLLMBaseURLField))
 
         clientLLMModelField = NSTextField()
         clientLLMModelField.placeholderString = ASRConfig.defaultClientLLMModel
-        clientLLMContainer.addArrangedSubview(makeRow(label: "LLM Model:", control: clientLLMModelField))
+        clientStack.addArrangedSubview(makeFormRow(label: "Model:", control: clientLLMModelField))
 
         clientLLMAPIKeyField = NSSecureTextField()
         clientLLMAPIKeyField.placeholderString = "可选，留空则不发送 Authorization 头"
-        clientLLMContainer.addArrangedSubview(makeRow(label: "LLM API Key:", control: clientLLMAPIKeyField))
+        clientStack.addArrangedSubview(makeFormRow(label: "API Key:", control: clientLLMAPIKeyField))
 
-        testClientLLMButton = NSButton(title: "测试直连润色", target: self, action: #selector(testClientLLMClicked))
+        let promptScrollView = makePromptTextView(height: 84)
+        clientStack.addArrangedSubview(
+            makeFormRow(label: "润色提示词:", control: promptScrollView, rowAlignment: .top)
+        )
+
+        let promptHint = makeWrappingLabel(
+            text: "System Prompt 留空保存时将自动恢复内置默认润色提示词。",
+            fontSize: 11,
+            color: .secondaryLabelColor
+        )
+        clientStack.addArrangedSubview(makeIndentedRow(control: promptHint))
+
+        testClientLLMButton = NSButton(title: "测试直连 LLM", target: self, action: #selector(testClientLLMClicked))
         testClientLLMButton.bezelStyle = .rounded
         testClientLLMButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         testClientLLMButton.setContentHuggingPriority(.required, for: .horizontal)
 
         clientLLMTestStatusLabel = makeTruncatingStatusLabel(fontSize: 11.5)
 
-        let clientLLMTestRow = NSStackView(views: [testClientLLMButton, clientLLMTestStatusLabel])
-        clientLLMTestRow.orientation = .horizontal
-        clientLLMTestRow.spacing = 10
-        clientLLMTestRow.alignment = .centerY
-        clientLLMTestRow.translatesAutoresizingMaskIntoConstraints = false
-        clientLLMTestRow.widthAnchor.constraint(lessThanOrEqualToConstant: controlColumnWidth).isActive = true
-        clientLLMContainer.addArrangedSubview(makeIndentedRow(control: clientLLMTestRow))
+        let clientTestRow = NSStackView(views: [testClientLLMButton, clientLLMTestStatusLabel])
+        clientTestRow.orientation = .horizontal
+        clientTestRow.distribution = .fill
+        clientTestRow.spacing = 10
+        clientTestRow.alignment = .centerY
+        clientStack.addArrangedSubview(makeIndentedRow(control: clientTestRow))
 
-        rootStack.addArrangedSubview(clientLLMContainer)
+        stack.addArrangedSubview(clientLLMCard)
+    }
 
-        rootStack.addArrangedSubview(makeSeparator())
+    // MARK: - Tab 3: 听写常规
 
-        // MARK: - 5. 通用交互与超时参数
-        rootStack.addArrangedSubview(makeSectionHeader("听写交互与超时参数"))
+    private func buildGeneralTab(into stack: NSStackView) {
+        // Card 1: 听写体验
+        let (experienceCard, experienceStack) = makeCard(title: "听写体验")
+
+        livePreviewCheckbox = NSButton(
+            checkboxWithTitle: "启用边录边显实时字幕 (WS 流式)",
+            target: nil,
+            action: nil
+        )
+        experienceStack.addArrangedSubview(
+            makeCheckboxBlock(
+                checkbox: livePreviewCheckbox,
+                subtitle: "使用 asr-hub 时在悬浮窗实时预览识别文字（支持 auto / doubao / wetype / qwen）。"
+            )
+        )
+
+        experienceStack.addArrangedSubview(makeDivider())
+
+        soundFeedbackCheckbox = NSButton(
+            checkboxWithTitle: "启用提示音反馈",
+            target: nil,
+            action: nil
+        )
+        experienceStack.addArrangedSubview(
+            makeCheckboxBlock(
+                checkbox: soundFeedbackCheckbox,
+                subtitle: "在开始录音、停止识别或出错时播放轻提示音。"
+            )
+        )
+
+        experienceStack.addArrangedSubview(makeDivider())
+
+        rawF5PassThroughCheckbox = NSButton(
+            checkboxWithTitle: "原始 F5 键穿透放行",
+            target: nil,
+            action: nil
+        )
+        experienceStack.addArrangedSubview(
+            makeCheckboxBlock(
+                checkbox: rawF5PassThroughCheckbox,
+                subtitle: "保留物理键盘原生 F5 行为，仅拦截经 HID 映射的听写触发键。"
+            )
+        )
+
+        stack.addArrangedSubview(experienceCard)
+
+        // Card 2: 手势与超时
+        let (timingCard, timingStack) = makeCard(title: "手势与超时")
 
         holdThresholdField = NSTextField()
-        holdThresholdField.placeholderString = "350"
-        holdThresholdField.widthAnchor.constraint(equalToConstant: 76).isActive = true
-        let holdHint = NSTextField(labelWithString: "ms（短按切换免提 / 长按松开即停，范围 150-2000）")
-        holdHint.font = NSFont.systemFont(ofSize: 11.5)
-        holdHint.textColor = .secondaryLabelColor
-        let holdStack = NSStackView(views: [holdThresholdField, holdHint])
-        holdStack.orientation = .horizontal
-        holdStack.spacing = 8
-        rootStack.addArrangedSubview(makeRow(label: "长按阈值:", control: holdStack))
+        holdThresholdField.placeholderString = "\(ASRConfig.defaultHoldThresholdMs)"
+        holdThresholdField.translatesAutoresizingMaskIntoConstraints = false
+        holdThresholdField.widthAnchor.constraint(equalToConstant: 78).isActive = true
+        let holdUnitLabel = NSTextField(labelWithString: "ms")
+        holdUnitLabel.font = NSFont.systemFont(ofSize: 12.5)
+        holdUnitLabel.textColor = .labelColor
+        holdUnitLabel.setContentHuggingPriority(.required, for: .horizontal)
+        let holdHintLabel = makeWrappingLabel(
+            text: "短按切换免提 / 长按松开即停（150–2000，默认 350）",
+            fontSize: 11.5,
+            color: .secondaryLabelColor
+        )
+        let holdRowContent = NSStackView(views: [holdThresholdField, holdUnitLabel, holdHintLabel])
+        holdRowContent.orientation = .horizontal
+        holdRowContent.distribution = .fill
+        holdRowContent.spacing = 8
+        holdRowContent.alignment = .centerY
+        timingStack.addArrangedSubview(makeFormRow(label: "长按/短按分界:", control: holdRowContent))
 
         baseTimeoutField = NSTextField()
-        baseTimeoutField.placeholderString = "35"
-        baseTimeoutField.widthAnchor.constraint(equalToConstant: 76).isActive = true
-        let timeoutHint = NSTextField(labelWithString: "秒（基础下限，长录音按音频时长自动放大至 360s）")
-        timeoutHint.font = NSFont.systemFont(ofSize: 11.5)
-        timeoutHint.textColor = .secondaryLabelColor
-        let timeoutStack = NSStackView(views: [baseTimeoutField, timeoutHint])
-        timeoutStack.orientation = .horizontal
-        timeoutStack.spacing = 8
-        rootStack.addArrangedSubview(makeRow(label: "基础超时:", control: timeoutStack))
-
-        rootStack.addArrangedSubview(makeSeparator())
-
-        // MARK: - 6. 扩展插件（按需启用）
-        rootStack.addArrangedSubview(makeSectionHeader("扩展插件（按需启用）"))
-
-        let pluginIntroLabel = makeWrappingLabel(
+        baseTimeoutField.placeholderString = String(format: "%.0f", ASRConfig.defaultRequestTimeoutSeconds)
+        baseTimeoutField.translatesAutoresizingMaskIntoConstraints = false
+        baseTimeoutField.widthAnchor.constraint(equalToConstant: 78).isActive = true
+        let timeoutUnitLabel = NSTextField(labelWithString: "秒")
+        timeoutUnitLabel.font = NSFont.systemFont(ofSize: 12.5)
+        timeoutUnitLabel.textColor = .labelColor
+        timeoutUnitLabel.setContentHuggingPriority(.required, for: .horizontal)
+        let timeoutHintLabel = makeWrappingLabel(
+            text: "基础下限，长录音按音频时长自动放大（15–360，默认 35）",
             fontSize: 11.5,
-            color: .secondaryLabelColor,
-            maxWidth: labelColumnWidth + 10 + controlColumnWidth
+            color: .secondaryLabelColor
         )
-        pluginIntroLabel.stringValue = "仅启用您需要的硬件或外部输入扩展；关闭插件后自动折叠详细设置且不占用后台资源，重新启用时保留原配置。"
-        rootStack.addArrangedSubview(pluginIntroLabel)
+        let timeoutRowContent = NSStackView(views: [baseTimeoutField, timeoutUnitLabel, timeoutHintLabel])
+        timeoutRowContent.orientation = .horizontal
+        timeoutRowContent.distribution = .fill
+        timeoutRowContent.spacing = 8
+        timeoutRowContent.alignment = .centerY
+        timingStack.addArrangedSubview(makeFormRow(label: "基础识别超时:", control: timeoutRowContent))
+
+        stack.addArrangedSubview(timingCard)
+
+        // Card 3: 本机麦克风保护
+        let (micCard, micStack) = makeCard(title: "本机麦克风保护")
+
+        keyboardAvoidRemoteMicCheckbox = NSButton(
+            checkboxWithTitle: "本机键盘听写自动避开远程虚拟麦",
+            target: self,
+            action: #selector(remoteTriggerSettingsChanged)
+        )
+        micStack.addArrangedSubview(
+            makeCheckboxBlock(
+                checkbox: keyboardAvoidRemoteMicCheckbox,
+                subtitle: "使用本机键盘听写时自动避开远程虚拟麦克风设备，防止系统默认输入切到无声虚拟通道。"
+            )
+        )
+
+        stack.addArrangedSubview(micCard)
+    }
+
+    // MARK: - Tab 4: 扩展插件
+
+    private func buildPluginsTab(into stack: NSStackView) {
+        let introLabel = makeWrappingLabel(
+            text: "按需启用扩展功能；未启用的插件不加载后台服务、不申请多余权限，停用后配置仍自动保留。",
+            fontSize: 12,
+            color: .secondaryLabelColor
+        )
+        stack.addArrangedSubview(introLabel)
 
         #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
-        // 插件卡片 1：小米遥控器原生直连 (ATVV 蓝牙)
+        // Plugin Card 1: 小米遥控器原生直连（ATVV 蓝牙）
         xiaomiDirectBLEEnabledCheckbox = NSButton(
-            checkboxWithTitle: "小米遥控器原生直连 (ATVV 蓝牙)",
+            checkboxWithTitle: "小米遥控器原生直连（ATVV 蓝牙）",
             target: self,
             action: #selector(xiaomiSettingsChanged)
         )
         xiaomiCardStatusLabel = makeTruncatingStatusLabel(fontSize: 11.5)
-        let xiaomiCardHeader = makePluginCardHeader(
+        let xiaomiHeader = makePluginCardHeader(
             checkbox: xiaomiDirectBLEEnabledCheckbox,
             permissionBadges: ["蓝牙", "输入监控"],
             statusLabel: xiaomiCardStatusLabel
         )
 
-        xiaomiDetailContainer = NSStackView()
-        xiaomiDetailContainer.orientation = .vertical
-        xiaomiDetailContainer.alignment = .leading
-        xiaomiDetailContainer.spacing = 8
-        xiaomiDetailContainer.detachesHiddenViews = true
+        xiaomiDetailContainer = FullWidthStackView()
+        xiaomiDetailContainer.spacing = 10
+
+        xiaomiDetailContainer.addArrangedSubview(makeDivider())
 
         xiaomiBLEStatusLabel = makeTruncatingStatusLabel(fontSize: 12)
         xiaomiBLEReconnectButton = NSButton(title: "重新扫描连接", target: self, action: #selector(reconnectXiaomiBLEClicked))
@@ -554,65 +904,70 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         xiaomiBLEReconnectButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         xiaomiBLEReconnectButton.setContentHuggingPriority(.required, for: .horizontal)
 
-        let xiaomiStatusStack = NSStackView(views: [xiaomiBLEStatusLabel, xiaomiBLEReconnectButton])
-        xiaomiStatusStack.orientation = .horizontal
-        xiaomiStatusStack.spacing = 8
-        xiaomiStatusStack.alignment = .centerY
-        xiaomiStatusStack.translatesAutoresizingMaskIntoConstraints = false
-        xiaomiStatusStack.widthAnchor.constraint(equalToConstant: controlColumnWidth - 20).isActive = true
-        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "蓝牙状态:", control: xiaomiStatusStack))
+        let xiaomiStatusContent = NSStackView(views: [xiaomiBLEStatusLabel, xiaomiBLEReconnectButton])
+        xiaomiStatusContent.orientation = .horizontal
+        xiaomiStatusContent.distribution = .fill
+        xiaomiStatusContent.spacing = 8
+        xiaomiStatusContent.alignment = .centerY
+        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "蓝牙连接状态:", control: xiaomiStatusContent))
 
-        let xiaomiSayAllHintLabel = makeWrappingLabel(
+        let xiaomiSayAllHint = makeWrappingLabel(
+            text: "提示：蓝牙 ATVV 为单宿主连接，开启直连模式时请先退出 SayAll；5 键自定义映射需授予「输入监控」权限（未授权时自动保留原生按键）。",
             fontSize: 11.5,
-            color: .systemOrange,
-            maxWidth: controlColumnWidth - 20
+            color: .systemOrange
         )
-        xiaomiSayAllHintLabel.stringValue = "提示：蓝牙 ATVV 为单宿主连接，开启直连模式时请先退出 SayAll；5 键自定义映射需在系统设置授予「输入监控」权限（未授权时自动保留原生按键）。"
-        xiaomiDetailContainer.addArrangedSubview(makeIndentedRow(control: xiaomiSayAllHintLabel))
+        xiaomiDetailContainer.addArrangedSubview(makeIndentedRow(control: xiaomiSayAllHint))
+
+        xiaomiDetailContainer.addArrangedSubview(makeDivider())
 
         xiaomiKeyMappingEnabledCheckbox = NSButton(
-            checkboxWithTitle: "启用遥控器常用按键映射（屏蔽休眠与原生 F5）",
+            checkboxWithTitle: "启用遥控器常用按键映射（屏蔽物理 F5 与电源休眠）",
             target: self,
             action: #selector(xiaomiSettingsChanged)
         )
-        xiaomiDetailContainer.addArrangedSubview(makeIndentedRow(control: xiaomiKeyMappingEnabledCheckbox))
+        xiaomiDetailContainer.addArrangedSubview(xiaomiKeyMappingEnabledCheckbox)
 
         xiaomiPowerActionPopup = makeXiaomiActionPopup()
-        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "电源键 (Power):", control: xiaomiPowerActionPopup, controlWidth: controlColumnWidth - 20))
+        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "电源键:", control: xiaomiPowerActionPopup))
 
         xiaomiBackActionPopup = makeXiaomiActionPopup()
-        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "返回键 (Back):", control: xiaomiBackActionPopup, controlWidth: controlColumnWidth - 20))
+        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "返回键:", control: xiaomiBackActionPopup))
 
         xiaomiHomeActionPopup = makeXiaomiActionPopup()
-        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "主页键 (Home):", control: xiaomiHomeActionPopup, controlWidth: controlColumnWidth - 20))
+        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "主页键:", control: xiaomiHomeActionPopup))
 
         xiaomiTVActionPopup = makeXiaomiActionPopup()
-        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "电视键 (TV):", control: xiaomiTVActionPopup, controlWidth: controlColumnWidth - 20))
+        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "TV 键:", control: xiaomiTVActionPopup))
 
         xiaomiMenuActionPopup = makeXiaomiActionPopup()
-        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "菜单键 (Menu):", control: xiaomiMenuActionPopup, controlWidth: controlColumnWidth - 20))
+        xiaomiDetailContainer.addArrangedSubview(makeFormRow(label: "菜单键:", control: xiaomiMenuActionPopup))
 
-        rootStack.addArrangedSubview(makePluginCard(header: xiaomiCardHeader, detailContainer: xiaomiDetailContainer))
+        stack.addArrangedSubview(
+            makePluginCard(
+                header: xiaomiHeader,
+                subtitle: "无需 SayAll / 虚拟声卡，直接接收蓝牙语音并支持常用 5 键映射。",
+                detailContainer: xiaomiDetailContainer
+            )
+        )
         #endif
 
-        // 插件卡片 2：外部虚拟麦触发 (SayAll / 虚拟麦)
+        // Plugin Card 2: 外部虚拟麦触发（SayAll / 虚拟麦）
         remoteTriggerEnabledCheckbox = NSButton(
-            checkboxWithTitle: "外部虚拟麦触发 (SayAll / 虚拟麦)",
+            checkboxWithTitle: "外部虚拟麦触发（SayAll / 虚拟麦）",
             target: self,
             action: #selector(remoteTriggerSettingsChanged)
         )
         remoteCardStatusLabel = makeTruncatingStatusLabel(fontSize: 11.5)
-        let remoteCardHeader = makePluginCardHeader(
+        let remoteHeader = makePluginCardHeader(
             checkbox: remoteTriggerEnabledCheckbox,
             permissionBadges: ["辅助功能"],
             statusLabel: remoteCardStatusLabel
         )
 
-        remoteMicDetailContainer = NSStackView()
-        remoteMicDetailContainer.orientation = .vertical
-        remoteMicDetailContainer.alignment = .leading
-        remoteMicDetailContainer.spacing = 8
-        remoteMicDetailContainer.detachesHiddenViews = true
+        remoteMicDetailContainer = FullWidthStackView()
+        remoteMicDetailContainer.spacing = 10
+
+        remoteMicDetailContainer.addArrangedSubview(makeDivider())
 
         remoteTriggerKeyPopup = NSPopUpButton()
         remoteTriggerKeyPopup.target = self
@@ -621,14 +976,29 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             remoteTriggerKeyPopup.addItem(withTitle: key.displayName)
             remoteTriggerKeyPopup.lastItem?.representedObject = key.rawValue
         }
-        remoteMicDetailContainer.addArrangedSubview(makeRow(label: "远程触发键:", control: remoteTriggerKeyPopup, controlWidth: controlColumnWidth - 20))
+        remoteMicDetailContainer.addArrangedSubview(makeFormRow(label: "触发按键:", control: remoteTriggerKeyPopup))
 
         remoteRequireMarkerCheckbox = NSButton(
-            checkboxWithTitle: "仅拦截 SayAll 合成事件标记 (0x5849414F，本机物理键盘原样放行)",
-            target: self,
+            checkboxWithTitle: "仅拦截 SayAll 合成标记 (0x5849414F)",
+            target: nil,
             action: nil
         )
-        remoteMicDetailContainer.addArrangedSubview(makeIndentedRow(control: remoteRequireMarkerCheckbox))
+        remoteRequireMarkerHintLabel = makeWrappingLabel(
+            text: "勾选后本机物理键盘同键位将原样放行。",
+            fontSize: 11.5,
+            color: .secondaryLabelColor
+        )
+        let markerIndentSpacer = NSView()
+        markerIndentSpacer.translatesAutoresizingMaskIntoConstraints = false
+        markerIndentSpacer.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        let markerSubRow = NSStackView(views: [markerIndentSpacer, remoteRequireMarkerHintLabel])
+        markerSubRow.orientation = .horizontal
+        markerSubRow.distribution = .fill
+        markerSubRow.alignment = .top
+        markerSubRow.spacing = 0
+        let markerBlock = FullWidthStackView(arrangedViews: [remoteRequireMarkerCheckbox, markerSubRow])
+        markerBlock.spacing = 3
+        remoteMicDetailContainer.addArrangedSubview(makeIndentedRow(control: markerBlock))
 
         remoteInputDevicePopup = NSPopUpButton()
         remoteInputDevicePopup.target = self
@@ -636,51 +1006,100 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         remoteInputDevicePopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         remoteInputDevicePopup.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        refreshAudioDevicesButton = NSButton(title: "刷新设备", target: self, action: #selector(refreshAudioDevicesClicked))
+        refreshAudioDevicesButton = NSButton(title: "刷新", target: self, action: #selector(refreshAudioDevicesClicked))
         refreshAudioDevicesButton.bezelStyle = .rounded
         refreshAudioDevicesButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         refreshAudioDevicesButton.setContentHuggingPriority(.required, for: .horizontal)
 
-        let remoteDevicePickerStack = NSStackView(views: [remoteInputDevicePopup, refreshAudioDevicesButton])
-        remoteDevicePickerStack.orientation = .horizontal
-        remoteDevicePickerStack.spacing = 8
-        remoteDevicePickerStack.alignment = .centerY
-        remoteDevicePickerStack.translatesAutoresizingMaskIntoConstraints = false
-        remoteDevicePickerStack.widthAnchor.constraint(equalToConstant: controlColumnWidth - 20).isActive = true
-        remoteMicDetailContainer.addArrangedSubview(makeRow(label: "目标输入设备:", control: remoteDevicePickerStack))
+        let devicePickerRow = NSStackView(views: [remoteInputDevicePopup, refreshAudioDevicesButton])
+        devicePickerRow.orientation = .horizontal
+        devicePickerRow.distribution = .fill
+        devicePickerRow.spacing = 8
+        devicePickerRow.alignment = .centerY
+        remoteMicDetailContainer.addArrangedSubview(makeFormRow(label: "目标输入设备:", control: devicePickerRow))
 
         remoteInputDeviceField = NSTextField()
         remoteInputDeviceField.placeholderString = ASRConfig.defaultRemoteInputDeviceUID
         remoteInputDeviceField.delegate = self
-        remoteMicDetailContainer.addArrangedSubview(makeRow(label: "设备 UID/名称:", control: remoteInputDeviceField, controlWidth: controlColumnWidth - 20))
+        remoteMicDetailContainer.addArrangedSubview(makeFormRow(label: "手动 UID/名称:", control: remoteInputDeviceField))
 
         remoteTailDrainField = NSTextField()
         remoteTailDrainField.placeholderString = "\(ASRConfig.defaultRemoteTailDrainMs)"
-        remoteTailDrainField.widthAnchor.constraint(equalToConstant: 76).isActive = true
-        let tailDrainHint = NSTextField(labelWithString: "ms（尾音缓冲，范围 0-600）")
-        tailDrainHint.font = NSFont.systemFont(ofSize: 11.5)
-        tailDrainHint.textColor = .secondaryLabelColor
-        let tailDrainStack = NSStackView(views: [remoteTailDrainField, tailDrainHint])
-        tailDrainStack.orientation = .horizontal
-        tailDrainStack.spacing = 8
-        remoteMicDetailContainer.addArrangedSubview(makeRow(label: "尾音缓冲:", control: tailDrainStack))
-
-        keyboardAvoidRemoteMicCheckbox = NSButton(
-            checkboxWithTitle: "本机键盘听写自动避开远程虚拟麦",
-            target: self,
-            action: #selector(remoteTriggerSettingsChanged)
-        )
-        remoteMicDetailContainer.addArrangedSubview(makeIndentedRow(control: keyboardAvoidRemoteMicCheckbox))
-
-        let remoteHintLabel = makeWrappingLabel(
+        remoteTailDrainField.translatesAutoresizingMaskIntoConstraints = false
+        remoteTailDrainField.widthAnchor.constraint(equalToConstant: 78).isActive = true
+        let tailUnitLabel = NSTextField(labelWithString: "ms")
+        tailUnitLabel.font = NSFont.systemFont(ofSize: 12.5)
+        tailUnitLabel.textColor = .labelColor
+        tailUnitLabel.setContentHuggingPriority(.required, for: .horizontal)
+        let tailHintLabel = makeWrappingLabel(
+            text: "松开按键后的尾音排空时长（0–600）",
             fontSize: 11.5,
-            color: .secondaryLabelColor,
-            maxWidth: controlColumnWidth - 20
+            color: .secondaryLabelColor
         )
-        remoteHintLabel.stringValue = "提示：推荐在 SayAll 中将语音键设为右 Option 并勾选合成标记；目标虚拟麦不可用时将报错而绝不回退本机麦。"
-        remoteMicDetailContainer.addArrangedSubview(makeIndentedRow(control: remoteHintLabel))
+        let tailRowContent = NSStackView(views: [remoteTailDrainField, tailUnitLabel, tailHintLabel])
+        tailRowContent.orientation = .horizontal
+        tailRowContent.distribution = .fill
+        tailRowContent.spacing = 8
+        tailRowContent.alignment = .centerY
+        remoteMicDetailContainer.addArrangedSubview(makeFormRow(label: "尾音排空时长:", control: tailRowContent))
 
-        rootStack.addArrangedSubview(makePluginCard(header: remoteCardHeader, detailContainer: remoteMicDetailContainer))
+        let remoteTipLabel = makeWrappingLabel(
+            text: "提示：推荐在 SayAll 中将语音键设为右 Option 并勾选合成标记；目标虚拟麦不可用时将报错而绝不回退本机麦。",
+            fontSize: 11.5,
+            color: .secondaryLabelColor
+        )
+        remoteMicDetailContainer.addArrangedSubview(makeIndentedRow(control: remoteTipLabel))
+
+        stack.addArrangedSubview(
+            makePluginCard(
+                header: remoteHeader,
+                subtitle: "通过外部工具的虚拟麦克风与合成快捷键触发纯按住说话。",
+                detailContainer: remoteMicDetailContainer
+            )
+        )
+    }
+
+    // MARK: - Reusable Native Card & Form Builders
+
+    private func makeCard(title: String? = nil, subtitle: String? = nil) -> (box: NSBox, contentStack: NSStackView) {
+        let box = NSBox()
+        box.boxType = .custom
+        box.cornerRadius = 10
+        box.borderWidth = 1
+        box.borderColor = NSColor.separatorColor.withAlphaComponent(0.6)
+        box.fillColor = NSColor.controlBackgroundColor
+        box.contentViewMargins = .zero
+        box.translatesAutoresizingMaskIntoConstraints = false
+
+        let cardStack = FullWidthStackView()
+        cardStack.spacing = 10
+        cardStack.translatesAutoresizingMaskIntoConstraints = false
+
+        if let title {
+            let titleLabel = NSTextField(labelWithString: title)
+            titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+            titleLabel.textColor = .labelColor
+            if let subtitle {
+                let subLabel = makeWrappingLabel(text: subtitle, fontSize: 11.5, color: .secondaryLabelColor)
+                let titleGroup = FullWidthStackView(arrangedViews: [titleLabel, subLabel])
+                titleGroup.spacing = 3
+                cardStack.addArrangedSubview(titleGroup)
+            } else {
+                cardStack.addArrangedSubview(titleLabel)
+            }
+        }
+
+        if let contentView = box.contentView {
+            contentView.addSubview(cardStack)
+            NSLayoutConstraint.activate([
+                cardStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 12),
+                cardStack.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -12),
+                cardStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+                cardStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14)
+            ])
+        }
+
+        return (box, cardStack)
     }
 
     private func makePluginCardHeader(
@@ -688,58 +1107,223 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         permissionBadges: [String],
         statusLabel: NSTextField
     ) -> NSStackView {
-        checkbox.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        checkbox.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         checkbox.setContentHuggingPriority(.required, for: .horizontal)
+        checkbox.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
         var views: [NSView] = [checkbox]
         for badge in permissionBadges {
-            let pill = NSTextField(labelWithString: " \(badge) ")
-            pill.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-            pill.textColor = .secondaryLabelColor
-            pill.wantsLayer = true
-            pill.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
-            pill.layer?.cornerRadius = 4
-            pill.setContentHuggingPriority(.required, for: .horizontal)
-            pill.setContentCompressionResistancePriority(.required, for: .horizontal)
-            views.append(pill)
+            views.append(makePermissionPill(badge))
         }
 
         let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
         views.append(spacer)
 
         statusLabel.alignment = .right
+        statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         views.append(statusLabel)
 
         let row = NSStackView(views: views)
         row.orientation = .horizontal
+        row.distribution = .fill
         row.alignment = .centerY
         row.spacing = 6
-        row.translatesAutoresizingMaskIntoConstraints = false
-        row.widthAnchor.constraint(equalToConstant: labelColumnWidth + controlColumnWidth - 10).isActive = true
         return row
     }
 
-    private func makePluginCard(header: NSView, detailContainer: NSStackView) -> NSBox {
-        let box = NSBox()
-        box.boxType = .custom
-        box.cornerRadius = 8
-        box.borderWidth = 1
-        box.borderColor = NSColor.separatorColor.withAlphaComponent(0.6)
-        box.fillColor = NSColor.controlBackgroundColor.withAlphaComponent(0.45)
-        box.contentViewMargins = NSSize(width: 10, height: 10)
-        box.translatesAutoresizingMaskIntoConstraints = false
+    private func makePermissionPill(_ title: String) -> NSBox {
+        let pillBox = NSBox()
+        pillBox.boxType = .custom
+        pillBox.cornerRadius = 5
+        pillBox.borderWidth = 0
+        pillBox.fillColor = NSColor.controlAccentColor.withAlphaComponent(0.12)
+        pillBox.contentViewMargins = .zero
+        pillBox.translatesAutoresizingMaskIntoConstraints = false
+        pillBox.setContentHuggingPriority(.required, for: .horizontal)
+        pillBox.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let cardStack = NSStackView(views: [header, detailContainer])
-        cardStack.orientation = .vertical
-        cardStack.alignment = .leading
-        cardStack.spacing = 10
-        cardStack.detachesHiddenViews = true
-        cardStack.translatesAutoresizingMaskIntoConstraints = false
+        let label = NSTextField(labelWithString: title)
+        label.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        box.contentView = cardStack
-        box.widthAnchor.constraint(equalToConstant: labelColumnWidth + 10 + controlColumnWidth).isActive = true
+        if let contentView = pillBox.contentView {
+            contentView.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
+                label.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
+                label.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
+                label.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -2)
+            ])
+        }
+        return pillBox
+    }
+
+    private func makePluginCard(
+        header: NSView,
+        subtitle: String,
+        detailContainer: NSStackView
+    ) -> NSBox {
+        let (box, cardStack) = makeCard()
+        let subLabel = makeWrappingLabel(text: subtitle, fontSize: 11.5, color: .secondaryLabelColor)
+
+        let headerBlock = FullWidthStackView(arrangedViews: [header, subLabel])
+        headerBlock.spacing = 4
+
+        cardStack.addArrangedSubview(headerBlock)
+        cardStack.addArrangedSubview(detailContainer)
         return box
+    }
+
+    private func makeCheckboxBlock(checkbox: NSButton, subtitle: String) -> NSStackView {
+        let subLabel = makeWrappingLabel(text: subtitle, fontSize: 11.5, color: .secondaryLabelColor)
+        let indentSpacer = NSView()
+        indentSpacer.translatesAutoresizingMaskIntoConstraints = false
+        indentSpacer.widthAnchor.constraint(equalToConstant: 18).isActive = true
+
+        let subRow = NSStackView(views: [indentSpacer, subLabel])
+        subRow.orientation = .horizontal
+        subRow.distribution = .fill
+        subRow.alignment = .top
+        subRow.spacing = 0
+
+        let block = FullWidthStackView(arrangedViews: [checkbox, subRow])
+        block.spacing = 3
+        return block
+    }
+
+    private func makePromptTextView(height: CGFloat) -> NSScrollView {
+        let scrollView = NSTextView.scrollableTextView()
+        scrollView.borderType = .bezelBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.heightAnchor.constraint(equalToConstant: height).isActive = true
+
+        guard let textView = scrollView.documentView as? NSTextView else {
+            let fallback = NSTextView(frame: NSRect(x: 0, y: 0, width: 320, height: height))
+            scrollView.documentView = fallback
+            clientLLMSystemPromptTextView = fallback
+            return scrollView
+        }
+        textView.minSize = NSSize(width: 0, height: height)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.font = NSFont.systemFont(ofSize: 12)
+        textView.textColor = .labelColor
+        textView.backgroundColor = .textBackgroundColor
+        textView.drawsBackground = true
+        textView.textContainerInset = NSSize(width: 4, height: 6)
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+
+        clientLLMSystemPromptTextView = textView
+        return scrollView
+    }
+
+    private func makeDivider() -> NSBox {
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        return sep
+    }
+
+    private func makeTruncatingStatusLabel(fontSize: CGFloat) -> NSTextField {
+        let label = NSTextField(labelWithString: "")
+        label.font = NSFont.systemFont(ofSize: fontSize)
+        label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        return label
+    }
+
+    private func makeWrappingLabel(
+        text: String,
+        fontSize: CGFloat,
+        weight: NSFont.Weight = .regular,
+        color: NSColor
+    ) -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = NSFont.systemFont(ofSize: fontSize, weight: weight)
+        label.textColor = color
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 0
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        return label
+    }
+
+    private func makeFormRow(
+        label: String,
+        control: NSView,
+        expandControl: Bool = true,
+        rowAlignment: NSLayoutConstraint.Attribute = .centerY
+    ) -> NSStackView {
+        let titleField = NSTextField(labelWithString: label)
+        titleField.alignment = .right
+        titleField.font = NSFont.systemFont(ofSize: 12.5)
+        titleField.textColor = .labelColor
+        titleField.translatesAutoresizingMaskIntoConstraints = false
+        titleField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleField.setContentCompressionResistancePriority(.required, for: .horizontal)
+        titleField.widthAnchor.constraint(equalToConstant: labelColumnWidth).isActive = true
+
+        if expandControl {
+            control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            if control is NSPopUpButton || control is NSTextField {
+                control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            }
+            let row = NSStackView(views: [titleField, control])
+            row.orientation = .horizontal
+            row.distribution = .fill
+            row.alignment = rowAlignment
+            row.spacing = 10
+            return row
+        } else {
+            let trailingSpacer = NSView()
+            trailingSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+            let row = NSStackView(views: [titleField, control, trailingSpacer])
+            row.orientation = .horizontal
+            row.distribution = .fill
+            row.alignment = rowAlignment
+            row.spacing = 10
+            return row
+        }
+    }
+
+    private func makeIndentedRow(control: NSView) -> NSStackView {
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.widthAnchor.constraint(equalToConstant: labelColumnWidth).isActive = true
+
+        let row = NSStackView(views: [spacer, control])
+        row.orientation = .horizontal
+        row.distribution = .fill
+        row.alignment = .centerY
+        row.spacing = 10
+        return row
+    }
+
+    private func setErrorMessage(_ message: String?) {
+        let text = (message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        errorLabel.stringValue = text
+        errorLabel.isHidden = text.isEmpty
     }
 
     #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
@@ -766,6 +1350,8 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         return action
     }
     #endif
+
+    // MARK: - Live Plugin Status
 
     func refreshPluginStatuses() {
         #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
@@ -806,86 +1392,21 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
-    private func makeSectionHeader(_ title: String) -> NSTextField {
-        let label = NSTextField(labelWithString: title)
-        label.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-        label.textColor = .labelColor
-        return label
-    }
-
-    private func makeTruncatingStatusLabel(fontSize: CGFloat) -> NSTextField {
-        let label = NSTextField(labelWithString: "")
-        label.font = NSFont.systemFont(ofSize: fontSize)
-        label.textColor = .secondaryLabelColor
-        label.lineBreakMode = .byTruncatingTail
-        label.maximumNumberOfLines = 1
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        return label
-    }
-
-    private func makeWrappingLabel(
-        fontSize: CGFloat,
-        color: NSColor,
-        maxWidth: CGFloat? = nil
-    ) -> NSTextField {
-        let width = maxWidth ?? controlColumnWidth
-        let label = NSTextField(wrappingLabelWithString: "")
-        label.font = NSFont.systemFont(ofSize: fontSize)
-        label.textColor = color
-        label.lineBreakMode = .byWordWrapping
-        label.maximumNumberOfLines = 2
-        label.preferredMaxLayoutWidth = width
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.widthAnchor.constraint(lessThanOrEqualToConstant: width).isActive = true
-        return label
-    }
-
-    private func makeSeparator() -> NSBox {
-        let sep = NSBox()
-        sep.boxType = .separator
-        sep.translatesAutoresizingMaskIntoConstraints = false
-        sep.widthAnchor.constraint(equalToConstant: labelColumnWidth + 10 + controlColumnWidth).isActive = true
-        return sep
-    }
-
-    private func makeRow(label: String, control: NSView, controlWidth: CGFloat? = nil) -> NSStackView {
-        let titleField = NSTextField(labelWithString: label)
-        titleField.alignment = .right
-        titleField.font = NSFont.systemFont(ofSize: 12.5)
-        titleField.translatesAutoresizingMaskIntoConstraints = false
-        titleField.widthAnchor.constraint(equalToConstant: labelColumnWidth).isActive = true
-
-        if control is NSTextField || control is NSPopUpButton {
-            control.translatesAutoresizingMaskIntoConstraints = false
-            control.widthAnchor.constraint(equalToConstant: controlWidth ?? controlColumnWidth).isActive = true
-        }
-
-        let row = NSStackView(views: [titleField, control])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 10
-        return row
-    }
-
-    private func makeIndentedRow(control: NSView) -> NSStackView {
-        let spacer = NSView()
-        spacer.translatesAutoresizingMaskIntoConstraints = false
-        spacer.widthAnchor.constraint(equalToConstant: labelColumnWidth).isActive = true
-
-        let row = NSStackView(views: [spacer, control])
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 10
-        return row
-    }
+    // MARK: - Config Load & Form Snapshot
 
     private func loadFromConfig() {
         let cfg = ASRConfig.shared.snapshot()
+        applyLocalConfigToForm(cfg, clearServerLLMAPIKey: true)
+    }
+
+    private func applyLocalConfigToForm(_ cfg: ASRConfigSnapshot, clearServerLLMAPIKey: Bool) {
         loadedSnapshot = cfg
+
         backendSegment.selectedSegment = (cfg.backendType == .asrHub) ? 0 : 1
         asrHubURLField.stringValue = cfg.asrHubBaseURL
-        lastCheckedASRHubURL = cfg.normalizedASRHubBaseURL
+        if clearServerLLMAPIKey {
+            lastCheckedASRHubURL = cfg.normalizedASRHubBaseURL
+        }
 
         if let idx = ASRHubProvider.allCases.firstIndex(of: cfg.asrHubProvider) {
             providerPopup.selectItem(at: idx)
@@ -905,11 +1426,18 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         clientLLMBaseURLField.stringValue = cfg.clientLLMBaseURL
         clientLLMModelField.stringValue = cfg.clientLLMModel
         clientLLMAPIKeyField.stringValue = cfg.clientLLMAPIKey
+        clientLLMSystemPromptTextView.string = cfg.normalizedClientLLMSystemPrompt
 
-        serverLLMAPIKeyField.stringValue = ""
+        if clearServerLLMAPIKey {
+            serverLLMAPIKeyField.stringValue = ""
+        }
 
+        livePreviewCheckbox.state = cfg.livePreviewEnabled ? .on : .off
+        soundFeedbackCheckbox.state = cfg.soundFeedbackEnabled ? .on : .off
+        rawF5PassThroughCheckbox.state = cfg.isRawF5PassThrough ? .on : .off
         holdThresholdField.stringValue = "\(cfg.holdThresholdMs)"
         baseTimeoutField.stringValue = String(format: "%.0f", cfg.requestTimeoutSeconds)
+        keyboardAvoidRemoteMicCheckbox.state = cfg.keyboardAvoidRemoteInputDevice ? .on : .off
 
         #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
         xiaomiDirectBLEEnabledCheckbox.state = cfg.xiaomiDirectBLEEnabled ? .on : .off
@@ -930,7 +1458,6 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         remoteInputDeviceField.stringValue = targetRemoteUID
         reloadAudioDevicePopup(selecting: targetRemoteUID)
         remoteTailDrainField.stringValue = "\(cfg.remoteTailDrainMs)"
-        keyboardAvoidRemoteMicCheckbox.state = cfg.keyboardAvoidRemoteInputDevice ? .on : .off
 
         updateCorruptedConfigBanner()
         updateSectionState()
@@ -992,7 +1519,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
     private func updateCorruptedConfigBanner() {
         let corrupted = ASRConfig.shared.hasCorruptedConfigOnDisk
-        corruptedConfigBannerRow.isHidden = !corrupted
+        corruptedConfigBannerBox.isHidden = !corrupted
         if corrupted, let errDetail = ASRConfig.shared.lastLoadError, !errDetail.isEmpty {
             corruptedConfigBannerLabel.toolTip = errDetail
         } else {
@@ -1014,6 +1541,12 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         let clientLLMURL = clientLLMBaseURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let clientLLMModel = clientLLMModelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let clientLLMAPIKey = clientLLMAPIKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPrompt = clientLLMSystemPromptTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clientPrompt = rawPrompt.isEmpty ? ASRConfig.defaultClientLLMSystemPrompt : rawPrompt
+
+        let livePreviewEnabled = (livePreviewCheckbox.state == .on)
+        let soundFeedbackEnabled = (soundFeedbackCheckbox.state == .on)
+        let rawF5PassThrough = (rawF5PassThroughCheckbox.state == .on)
 
         let rawHoldMs = Int(holdThresholdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
             ?? ASRConfig.defaultHoldThresholdMs
@@ -1067,15 +1600,15 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             clientLLMBaseURL: clientLLMURL.isEmpty ? ASRConfig.defaultClientLLMBaseURL : clientLLMURL,
             clientLLMModel: clientLLMModel.isEmpty ? ASRConfig.defaultClientLLMModel : clientLLMModel,
             clientLLMAPIKey: clientLLMAPIKey,
-            clientLLMSystemPrompt: base.clientLLMSystemPrompt,
+            clientLLMSystemPrompt: clientPrompt,
             openAIEndpointURL: openaiURL.isEmpty ? ASRConfig.defaultOpenAIEndpointURL : openaiURL,
             openAIModel: openaiModel.isEmpty ? ASRConfig.defaultOpenAIModel : openaiModel,
             openAIAPIKey: openAIAPIKey,
-            soundFeedbackEnabled: base.soundFeedbackEnabled,
-            livePreviewEnabled: base.livePreviewEnabled,
+            soundFeedbackEnabled: soundFeedbackEnabled,
+            livePreviewEnabled: livePreviewEnabled,
             holdThresholdMs: holdMs,
             requestTimeoutSeconds: baseTimeout,
-            isRawF5PassThrough: base.isRawF5PassThrough,
+            isRawF5PassThrough: rawF5PassThrough,
             remoteTriggerEnabled: remoteEnabled,
             remoteTriggerKey: remoteKey,
             remoteTriggerRequireSyntheticMarker: remoteRequireMarker,
@@ -1094,6 +1627,96 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         )
     }
 
+    private func mergeFormEditsIncludingExtendedFields(
+        loaded: ASRConfigSnapshot,
+        edited: ASRConfigSnapshot,
+        latestDisk: ASRConfigSnapshot
+    ) -> (merged: ASRConfigSnapshot, conflicts: [String]) {
+        let (baseMerged, baseConflicts) = ASRConfig.mergeFormEdits(
+            loaded: loaded,
+            edited: edited,
+            latestDisk: latestDisk
+        )
+        var conflicts = baseConflicts
+
+        func resolveExtra<T: Equatable>(
+            label: String,
+            loadedVal: T,
+            editedVal: T,
+            diskVal: T
+        ) -> T {
+            guard editedVal != loadedVal else {
+                return diskVal
+            }
+            if diskVal != loadedVal && diskVal != editedVal {
+                conflicts.append(label)
+            }
+            return editedVal
+        }
+
+        let resolvedPrompt = resolveExtra(
+            label: "客户端直连 LLM 润色提示词",
+            loadedVal: loaded.normalizedClientLLMSystemPrompt,
+            editedVal: edited.normalizedClientLLMSystemPrompt,
+            diskVal: latestDisk.normalizedClientLLMSystemPrompt
+        )
+        let resolvedSound = resolveExtra(
+            label: "启用提示音反馈",
+            loadedVal: loaded.soundFeedbackEnabled,
+            editedVal: edited.soundFeedbackEnabled,
+            diskVal: latestDisk.soundFeedbackEnabled
+        )
+        let resolvedLivePreview = resolveExtra(
+            label: "启用边录边显实时字幕",
+            loadedVal: loaded.livePreviewEnabled,
+            editedVal: edited.livePreviewEnabled,
+            diskVal: latestDisk.livePreviewEnabled
+        )
+        let resolvedRawF5 = resolveExtra(
+            label: "原始 F5 键穿透放行",
+            loadedVal: loaded.isRawF5PassThrough,
+            editedVal: edited.isRawF5PassThrough,
+            diskVal: latestDisk.isRawF5PassThrough
+        )
+
+        let merged = ASRConfigSnapshot(
+            operatingMode: baseMerged.operatingMode,
+            backendType: baseMerged.backendType,
+            asrHubBaseURL: baseMerged.asrHubBaseURL,
+            asrHubProvider: baseMerged.asrHubProvider,
+            llmPolishEnabled: baseMerged.llmPolishEnabled,
+            llmPolishSource: baseMerged.llmPolishSource,
+            clientLLMBaseURL: baseMerged.clientLLMBaseURL,
+            clientLLMModel: baseMerged.clientLLMModel,
+            clientLLMAPIKey: baseMerged.clientLLMAPIKey,
+            clientLLMSystemPrompt: resolvedPrompt,
+            openAIEndpointURL: baseMerged.openAIEndpointURL,
+            openAIModel: baseMerged.openAIModel,
+            openAIAPIKey: baseMerged.openAIAPIKey,
+            soundFeedbackEnabled: resolvedSound,
+            livePreviewEnabled: resolvedLivePreview,
+            holdThresholdMs: baseMerged.holdThresholdMs,
+            requestTimeoutSeconds: baseMerged.requestTimeoutSeconds,
+            isRawF5PassThrough: resolvedRawF5,
+            remoteTriggerEnabled: baseMerged.remoteTriggerEnabled,
+            remoteTriggerKey: baseMerged.remoteTriggerKey,
+            remoteTriggerRequireSyntheticMarker: baseMerged.remoteTriggerRequireSyntheticMarker,
+            remoteTriggerEventUserData: baseMerged.remoteTriggerEventUserData,
+            remoteInputDeviceUID: baseMerged.remoteInputDeviceUID,
+            remoteTailDrainMs: baseMerged.remoteTailDrainMs,
+            keyboardAvoidRemoteInputDevice: baseMerged.keyboardAvoidRemoteInputDevice,
+            xiaomiDirectBLEEnabled: baseMerged.xiaomiDirectBLEEnabled,
+            xiaomiRemotePeripheralUUID: baseMerged.xiaomiRemotePeripheralUUID,
+            xiaomiRemoteKeyMappingEnabled: baseMerged.xiaomiRemoteKeyMappingEnabled,
+            xiaomiPowerAction: baseMerged.xiaomiPowerAction,
+            xiaomiBackAction: baseMerged.xiaomiBackAction,
+            xiaomiHomeAction: baseMerged.xiaomiHomeAction,
+            xiaomiTVAction: baseMerged.xiaomiTVAction,
+            xiaomiMenuAction: baseMerged.xiaomiMenuAction
+        )
+        return (merged, conflicts)
+    }
+
     private func hasLocalFormEdits() -> Bool {
         guard let loaded = loadedSnapshot else { return false }
         let edited = buildFormSnapshot(basedOn: loaded)
@@ -1102,11 +1725,10 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
     private func updateSectionState() {
         let isHub = (backendSegment.selectedSegment == 0)
-        asrHubURLField.alphaValue = isHub ? 1.0 : 0.65
-        providerPopup.alphaValue = isHub ? 1.0 : 0.65
-        openAIURLField.alphaValue = isHub ? 0.65 : 1.0
-        openAIModelField.alphaValue = isHub ? 0.65 : 1.0
-        openAIAPIKeyField.alphaValue = isHub ? 0.65 : 1.0
+        asrHubCard.isHidden = !isHub
+        openAICard.isHidden = isHub
+        healthStatusRow.isHidden = !isHub
+        openAIHealthHintRow.isHidden = isHub
 
         llmSourceSegment.setEnabled(isHub, forSegment: 0)
         if !isHub && llmSourceSegment.selectedSegment == 0 {
@@ -1115,14 +1737,14 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         llmBackendHintRow.isHidden = isHub
 
         let isServerLLM = (llmSourceSegment.selectedSegment == 0)
-        serverLLMContainer.isHidden = !isServerLLM
-        clientLLMContainer.isHidden = isServerLLM
+        serverLLMCard.isHidden = !isServerLLM
+        clientLLMCard.isHidden = isServerLLM
 
         let polishOn = (polishCheckbox.state == .on)
         let llmAlpha: CGFloat = polishOn ? 1.0 : 0.72
         llmSourceSegment.alphaValue = llmAlpha
-        serverLLMContainer.alphaValue = llmAlpha
-        clientLLMContainer.alphaValue = llmAlpha
+        serverLLMCard.alphaValue = llmAlpha
+        clientLLMCard.alphaValue = llmAlpha
 
         #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
         let xiaomiOn = (xiaomiDirectBLEEnabledCheckbox.state == .on)
@@ -1147,15 +1769,21 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         if isF13Selected {
             remoteRequireMarkerCheckbox.state = .on
             remoteRequireMarkerCheckbox.isEnabled = false
-            remoteRequireMarkerCheckbox.title = "仅拦截 SayAll 合成事件标记 (0x5849414F，选择 F13 时强制开启以保护本机麦克风键)"
+            remoteRequireMarkerCheckbox.title = "仅拦截 SayAll 合成标记 (0x5849414F)"
             remoteRequireMarkerCheckbox.toolTip = "F13 与本机物理麦克风键 HID 重映射共用键码，选择 F13 时强制校验 SayAll 合成标记以防止劫持本机听写。"
+            remoteRequireMarkerHintLabel.stringValue = "选择 F13 时强制开启以保护本机物理麦克风键，避免劫持本机听写。"
+            remoteRequireMarkerHintLabel.textColor = .systemOrange
         } else {
             remoteRequireMarkerCheckbox.isEnabled = true
-            remoteRequireMarkerCheckbox.title = "仅拦截 SayAll 合成事件标记 (0x5849414F，本机物理键盘原样放行)"
+            remoteRequireMarkerCheckbox.title = "仅拦截 SayAll 合成标记 (0x5849414F)"
             remoteRequireMarkerCheckbox.toolTip = nil
+            remoteRequireMarkerHintLabel.stringValue = "勾选后本机物理键盘同键位将原样放行。"
+            remoteRequireMarkerHintLabel.textColor = .secondaryLabelColor
         }
         refreshPluginStatuses()
     }
+
+    // MARK: - Async Health & Server LLM Sync
 
     private func refreshASRHubStatusAndLLMConfig(forceOverwriteFields: Bool) {
         activeHealthTask?.cancel()
@@ -1291,6 +1919,11 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             serverLLMSyncStatusLabel.textColor = .systemRed
             serverLLMSyncStatusLabel.stringValue = msg
             serverLLMSyncStatusLabel.toolTip = msg
+            if closeWindowOnSuccess {
+                selectTab(.asr)
+                setErrorMessage("请先填写 asr-hub Base URL")
+                window?.makeFirstResponder(asrHubURLField)
+            }
             return
         }
 
@@ -1299,7 +1932,8 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             serverLLMSyncStatusLabel.textColor = .systemRed
             serverLLMSyncStatusLabel.stringValue = "❌ \(msg)"
             serverLLMSyncStatusLabel.toolTip = msg
-            errorLabel.stringValue = msg
+            selectTab(.llm)
+            setErrorMessage(msg)
             return
         }
 
@@ -1309,7 +1943,9 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             serverLLMSyncStatusLabel.stringValue = "❌ \(msg)"
             serverLLMSyncStatusLabel.toolTip = msg
             if closeWindowOnSuccess {
-                errorLabel.stringValue = msg
+                selectTab(.llm)
+                setErrorMessage(msg)
+                window?.makeFirstResponder(llmURL.isEmpty ? serverLLMBaseURLField : serverLLMModelField)
             }
             return
         }
@@ -1352,7 +1988,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
                 self.onServerLLMConfigUpdated?(updated)
                 self.onSaved?()
                 if closeWindowOnSuccess {
-                    self.errorLabel.stringValue = ""
+                    self.setErrorMessage(nil)
                     self.window?.close()
                 }
             case .failure(let error):
@@ -1362,9 +1998,10 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
                 self.serverLLMSyncStatusLabel.stringValue = failShort
                 self.serverLLMSyncStatusLabel.toolTip = error.localizedDescription
                 if closeWindowOnSuccess {
-                    self.errorLabel.stringValue = "本地设置已保存，但同步 asr-hub LLM 失败: \(error.localizedDescription)"
+                    self.selectTab(.llm)
+                    self.setErrorMessage("本地设置已保存，但同步 asr-hub LLM 失败: \(error.localizedDescription)")
                 } else {
-                    self.errorLabel.stringValue = "同步 asr-hub LLM 失败: \(error.localizedDescription)"
+                    self.setErrorMessage("同步 asr-hub LLM 失败: \(error.localizedDescription)")
                 }
             }
         }
@@ -1418,6 +2055,12 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
     // MARK: - Actions
 
+    @objc private func tabSelectionChanged() {
+        let idx = tabSegment.selectedSegment
+        guard idx >= 0, idx < SettingsTab.allCases.count else { return }
+        tabView.selectTabViewItem(at: idx)
+    }
+
     @objc private func backendSelectionChanged() {
         let isHub = (backendSegment.selectedSegment == 0)
         if !isHub {
@@ -1453,7 +2096,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             refreshPluginStatuses()
         } else {
             xiaomiBLEStatusLabel.textColor = .systemOrange
-            xiaomiBLEStatusLabel.stringValue = "请先点击「保存」以启用小米蓝牙直连"
+            xiaomiBLEStatusLabel.stringValue = "请先点击「保存并生效」以启用小米蓝牙直连"
             xiaomiBLEStatusLabel.toolTip = xiaomiBLEStatusLabel.stringValue
         }
     }
@@ -1486,7 +2129,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     }
 
     @objc private func syncServerLLMClicked() {
-        errorLabel.stringValue = ""
+        setErrorMessage(nil)
         syncServerLLMToHub(closeWindowOnSuccess: false)
     }
 
@@ -1494,8 +2137,10 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         let baseURL = clientLLMBaseURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = clientLLMModelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let apiKey = clientLLMAPIKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let promptRaw = clientLLMSystemPromptTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard ASRClient.buildChatCompletionsURL(from: baseURL) != nil else {
+        let resolvedBaseURL = baseURL.isEmpty ? ASRConfig.defaultClientLLMBaseURL : baseURL
+        guard ASRClient.buildChatCompletionsURL(from: resolvedBaseURL) != nil else {
             let msg = "❌ 请输入有效的 http:// 或 https:// LLM Base URL"
             clientLLMTestStatusLabel.textColor = .systemRed
             clientLLMTestStatusLabel.stringValue = msg
@@ -1505,6 +2150,8 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
         activeClientLLMTestTask?.cancel()
         activeClientLLMTestTask = nil
+        clientLLMTestGeneration &+= 1
+        let testGen = clientLLMTestGeneration
         let sessionGen = windowSessionGeneration
 
         testClientLLMButton.isEnabled = false
@@ -1512,24 +2159,51 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         clientLLMTestStatusLabel.stringValue = "测试润色中..."
         clientLLMTestStatusLabel.toolTip = nil
 
-        activeClientLLMTestTask = ASRClient.shared.testClientLLM(
-            baseURL: baseURL,
-            model: model.isEmpty ? ASRConfig.defaultClientLLMModel : model,
-            apiKey: apiKey
-        ) { [weak self] ok, outputOrError, latencyMs in
-            guard let self = self, sessionGen == self.windowSessionGeneration else { return }
+        let start = Date()
+        let baseSnapshot = ASRConfig.shared.snapshot()
+        let testSnapshot = ASRConfigSnapshot(
+            operatingMode: baseSnapshot.operatingMode,
+            backendType: baseSnapshot.backendType,
+            asrHubBaseURL: baseSnapshot.asrHubBaseURL,
+            asrHubProvider: baseSnapshot.asrHubProvider,
+            llmPolishEnabled: true,
+            llmPolishSource: .clientDirect,
+            clientLLMBaseURL: resolvedBaseURL,
+            clientLLMModel: model.isEmpty ? ASRConfig.defaultClientLLMModel : model,
+            clientLLMAPIKey: apiKey,
+            clientLLMSystemPrompt: promptRaw.isEmpty ? ASRConfig.defaultClientLLMSystemPrompt : promptRaw,
+            openAIEndpointURL: baseSnapshot.openAIEndpointURL,
+            openAIModel: baseSnapshot.openAIModel,
+            openAIAPIKey: baseSnapshot.openAIAPIKey,
+            soundFeedbackEnabled: baseSnapshot.soundFeedbackEnabled,
+            livePreviewEnabled: baseSnapshot.livePreviewEnabled,
+            holdThresholdMs: baseSnapshot.holdThresholdMs,
+            requestTimeoutSeconds: 30.0,
+            isRawF5PassThrough: baseSnapshot.isRawF5PassThrough
+        )
+
+        activeClientLLMTestTask = ASRClient.shared.polishTextDirect(
+            text: "呃那个测试一下润色功能",
+            config: testSnapshot
+        ) { [weak self] result in
+            guard let self = self,
+                  sessionGen == self.windowSessionGeneration,
+                  testGen == self.clientLLMTestGeneration else { return }
             self.activeClientLLMTestTask = nil
             self.testClientLLMButton.isEnabled = true
-            if ok {
-                let preview = outputOrError.count > 36
-                    ? String(outputOrError.prefix(36)) + "…"
-                    : outputOrError
+            let latencyMs = Int(Date().timeIntervalSince(start) * 1000.0)
+            switch result {
+            case .success(let output):
+                let preview = output.count > 36
+                    ? String(output.prefix(36)) + "…"
+                    : output
                 let msg = "✅ 润色正常 (\(latencyMs)ms): \(preview)"
                 self.clientLLMTestStatusLabel.textColor = .systemGreen
                 self.clientLLMTestStatusLabel.stringValue = msg
-                self.clientLLMTestStatusLabel.toolTip = "✅ (\(latencyMs)ms): \(outputOrError)"
-            } else {
-                let msg = "❌ 失败 (\(latencyMs)ms): \(outputOrError)"
+                self.clientLLMTestStatusLabel.toolTip = "✅ (\(latencyMs)ms): \(output)"
+            case .failure(let error):
+                if case .cancelled = error { return }
+                let msg = "❌ 失败 (\(latencyMs)ms): \(error.localizedDescription)"
                 self.clientLLMTestStatusLabel.textColor = .systemRed
                 self.clientLLMTestStatusLabel.stringValue = msg
                 self.clientLLMTestStatusLabel.toolTip = msg
@@ -1556,9 +2230,11 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         testClientLLMButton.isEnabled = true
         saveButton.isEnabled = true
 
+        let defaults = ASRConfigSnapshot.defaults
+
         asrHubURLField.stringValue = ASRConfig.defaultASRHubBaseURL
         providerPopup.selectItem(at: 0)
-        polishCheckbox.state = .off
+        polishCheckbox.state = defaults.llmPolishEnabled ? .on : .off
         llmSourceSegment.selectedSegment = (backendSegment.selectedSegment == 0) ? 0 : 1
         serverLLMEnabledCheckbox.state = .off
         serverLLMBaseURLField.stringValue = ""
@@ -1569,14 +2245,20 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         serverLLMSyncStatusLabel.toolTip = nil
         clientLLMBaseURLField.stringValue = ASRConfig.defaultClientLLMBaseURL
         clientLLMModelField.stringValue = ASRConfig.defaultClientLLMModel
+        clientLLMSystemPromptTextView.string = ASRConfig.defaultClientLLMSystemPrompt
         clientLLMTestStatusLabel.stringValue = ""
         clientLLMTestStatusLabel.toolTip = nil
         openAIURLField.stringValue = ASRConfig.defaultOpenAIEndpointURL
         openAIModelField.stringValue = ASRConfig.defaultOpenAIModel
+
+        livePreviewCheckbox.state = defaults.livePreviewEnabled ? .on : .off
+        soundFeedbackCheckbox.state = defaults.soundFeedbackEnabled ? .on : .off
+        rawF5PassThroughCheckbox.state = defaults.isRawF5PassThrough ? .on : .off
         holdThresholdField.stringValue = "\(ASRConfig.defaultHoldThresholdMs)"
         baseTimeoutField.stringValue = String(format: "%.0f", ASRConfig.defaultRequestTimeoutSeconds)
+        keyboardAvoidRemoteMicCheckbox.state = ASRConfig.defaultKeyboardAvoidRemoteInputDevice ? .on : .off
+
         #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
-        let defaults = ASRConfigSnapshot.defaults
         xiaomiDirectBLEEnabledCheckbox.state = defaults.xiaomiDirectBLEEnabled ? .on : .off
         xiaomiKeyMappingEnabledCheckbox.state = defaults.xiaomiRemoteKeyMappingEnabled ? .on : .off
         selectXiaomiAction(defaults.xiaomiPowerAction, in: xiaomiPowerActionPopup)
@@ -1594,9 +2276,9 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         remoteInputDeviceField.stringValue = ASRConfig.defaultRemoteInputDeviceUID
         reloadAudioDevicePopup(selecting: ASRConfig.defaultRemoteInputDeviceUID)
         remoteTailDrainField.stringValue = "\(ASRConfig.defaultRemoteTailDrainMs)"
-        keyboardAvoidRemoteMicCheckbox.state = ASRConfig.defaultKeyboardAvoidRemoteInputDevice ? .on : .off
-        errorLabel.stringValue = ""
-        let hint = "已填充默认参数（未清除 API Key），点击保存生效"
+
+        setErrorMessage(nil)
+        let hint = "已填充默认参数（未清除 API Key），点击「保存并生效」应用"
         healthStatusLabel.stringValue = hint
         healthStatusLabel.toolTip = hint
         healthStatusLabel.textColor = .secondaryLabelColor
@@ -1620,20 +2302,60 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             : .asrHubServer
         let clientLLMURL = clientLLMBaseURLField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        // 1. 校验 Tab 1: 语音识别地址
         let activeASRURL = (backendType == .asrHub) ? hubURL : openaiURL
         guard let parsed = URL(string: activeASRURL),
               let scheme = parsed.scheme?.lowercased(),
               (scheme == "http" || scheme == "https"),
               parsed.host != nil else {
-            errorLabel.stringValue = "请输入有效的 http:// 或 https:// ASR 服务地址"
+            selectTab(.asr)
+            setErrorMessage("请输入有效的 http:// 或 https:// ASR 服务地址")
+            window?.makeFirstResponder(backendType == .asrHub ? asrHubURLField : openAIURLField)
             return
         }
 
+        // 2. 校验 Tab 2: 客户端直连 LLM 地址
         if polishEnabled && llmSource == .clientDirect {
             let resolvedClientURL = clientLLMURL.isEmpty ? ASRConfig.defaultClientLLMBaseURL : clientLLMURL
             guard ASRClient.buildChatCompletionsURL(from: resolvedClientURL) != nil else {
-                errorLabel.stringValue = "请输入有效的 http:// 或 https:// 客户端直连 LLM Base URL"
+                selectTab(.llm)
+                setErrorMessage("请输入有效的 http:// 或 https:// 客户端直连 LLM Base URL")
+                window?.makeFirstResponder(clientLLMBaseURLField)
                 return
+            }
+        }
+
+        // 3. 校验 Tab 3: 手势与超时参数
+        let holdText = holdThresholdField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !holdText.isEmpty {
+            guard let holdVal = Int(holdText), (150...2000).contains(holdVal) else {
+                selectTab(.general)
+                setErrorMessage("长按/短按分界阈值需为 150–2000 之间的整数 (ms)")
+                window?.makeFirstResponder(holdThresholdField)
+                return
+            }
+        }
+
+        let timeoutText = baseTimeoutField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !timeoutText.isEmpty {
+            guard let timeoutVal = Double(timeoutText), (15.0...360.0).contains(timeoutVal) else {
+                selectTab(.general)
+                setErrorMessage("基础识别超时需为 15–360 之间的数值 (秒)")
+                window?.makeFirstResponder(baseTimeoutField)
+                return
+            }
+        }
+
+        // 4. 校验 Tab 4: 虚拟麦尾音排空时长
+        if remoteTriggerEnabledCheckbox.state == .on {
+            let tailText = remoteTailDrainField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tailText.isEmpty {
+                guard let tailVal = Int(tailText), (0...600).contains(tailVal) else {
+                    selectTab(.plugins)
+                    setErrorMessage("尾音排空时长需为 0–600 之间的整数 (ms)")
+                    window?.makeFirstResponder(remoteTailDrainField)
+                    return
+                }
             }
         }
 
@@ -1660,7 +2382,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             targetToSave = formSnapshot
             allowOverwriteCorrupted = true
         } else if let loaded = loadedSnapshot {
-            let (merged, conflicts) = ASRConfig.mergeFormEdits(
+            let (merged, conflicts) = mergeFormEditsIncludingExtendedFields(
                 loaded: loaded,
                 edited: formSnapshot,
                 latestDisk: latestDisk
@@ -1686,14 +2408,14 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         }
 
         guard ASRConfig.shared.saveSnapshot(targetToSave, allowOverwriteCorrupted: allowOverwriteCorrupted) else {
-            errorLabel.stringValue = "保存配置文件失败，请检查 ~/.config/f5relay/config.json 权限"
+            setErrorMessage("保存配置文件失败，请检查 ~/.config/f5relay/config.json 权限")
             return
         }
 
         KeyInterceptor.shared.syncFromConfig()
-        loadedSnapshot = ASRConfig.shared.snapshot()
-        updateCorruptedConfigBanner()
-        errorLabel.stringValue = ""
+        let savedSnapshot = ASRConfig.shared.snapshot()
+        applyLocalConfigToForm(savedSnapshot, clearServerLLMAPIKey: false)
+        setErrorMessage(nil)
         onSaved?()
 
         if backendType == .asrHub && llmSource == .asrHubServer && hasPendingServerLLMModifications() {
