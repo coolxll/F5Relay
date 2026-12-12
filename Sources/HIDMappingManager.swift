@@ -7,8 +7,24 @@ struct KeyMapping: Equatable, Hashable {
 
 struct HIDDeviceSnapshot {
     let registryID: UInt64
+    let vendorID: UInt32
+    let productID: UInt32
     let productName: String
     let mappingsResult: Result<[KeyMapping], Error>
+
+    init(
+        registryID: UInt64,
+        vendorID: UInt32 = 0,
+        productID: UInt32 = 0,
+        productName: String,
+        mappingsResult: Result<[KeyMapping], Error>
+    ) {
+        self.registryID = registryID
+        self.vendorID = vendorID
+        self.productID = productID
+        self.productName = productName
+        self.mappingsResult = mappingsResult
+    }
 }
 
 protocol HIDServiceBackend {
@@ -37,6 +53,8 @@ struct IOKitHIDServiceBackend: HIDServiceBackend {
                 )
                 return HIDDeviceSnapshot(
                     registryID: dev.registryID,
+                    vendorID: dev.vendorID,
+                    productID: dev.productID,
                     productName: dev.productName,
                     mappingsResult: .failure(err)
                 )
@@ -51,6 +69,8 @@ struct IOKitHIDServiceBackend: HIDServiceBackend {
             }
             return HIDDeviceSnapshot(
                 registryID: dev.registryID,
+                vendorID: dev.vendorID,
+                productID: dev.productID,
                 productName: dev.productName,
                 mappingsResult: .success(pairs)
             )
@@ -108,10 +128,31 @@ enum HIDMappingManager {
     private static var currentGeneration: UInt64 = 0
     private static var isApplyInFlight: Bool = false
     private static var isTerminated: Bool = false
+    private static var _shouldSkipDevicePredicate: ((UInt32, UInt32) -> Bool)? = nil
     private static let stateLock = NSLock()
 
-    // 专属串行后台队列，隔离所有 IOKit HID 调用与按设备所有权状态机
-    private static let hidQueue = DispatchQueue(label: "com.lynn.F5Relay.hidQueue", qos: .utility)
+    /// 通用插件设备认领过滤谓词：当插件声明接管某 `(vendorID, productID)` 时返回 `true`，
+    /// HIDMappingManager 立即跳过该设备并释放旧有所有权，避免与插件争抢同一设备的 UserKeyMapping
+    static var shouldSkipDevicePredicate: ((_ vendorID: UInt32, _ productID: UInt32) -> Bool)? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _shouldSkipDevicePredicate
+        }
+        set {
+            stateLock.lock()
+            _shouldSkipDevicePredicate = newValue
+            stateLock.unlock()
+        }
+    }
+
+    private static func shouldSkipDevice(_ device: HIDDeviceSnapshot, predicate: ((UInt32, UInt32) -> Bool)?) -> Bool {
+        predicate?(device.vendorID, device.productID) ?? false
+    }
+
+    // 专属串行后台队列，与输入插件共用，串行化所有 IOKit UserKeyMapping 读写以杜绝跨队列竞态
+    static let sharedHIDQueue = DispatchQueue(label: "com.lynn.F5Relay.hidQueue", qos: .utility)
+    private static var hidQueue: DispatchQueue { sharedHIDQueue }
 
     // 独立微秒级短锁，主线程读取绝无阻塞
     private static var _isMappingActiveCached: Bool = false
@@ -187,6 +228,7 @@ enum HIDMappingManager {
         currentGeneration = 0
         isApplyInFlight = false
         isTerminated = false
+        _shouldSkipDevicePredicate = nil
         stateLock.unlock()
 
         backend = newBackend
@@ -211,11 +253,94 @@ enum HIDMappingManager {
         }
     }
 
+    /// 主动在共享串行队列上释放已被插件认领设备（命中 `shouldSkipDevicePredicate`）的麦克风映射所有权（不受 isApplyInFlight 去重阻塞）
+    static func releaseDevicesMatchingPredicateAsync(completion: ((Bool) -> Void)? = nil) {
+        hidQueue.async {
+            let ok = releaseDevicesMatchingPredicateSyncInternal()
+            if let completion = completion {
+                DispatchQueue.main.async {
+                    completion(ok)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    static func releaseDevicesMatchingPredicateSyncInternal() -> Bool {
+        let predicate = shouldSkipDevicePredicate
+        guard let predicate else { return true }
+
+        let ownedDevices: [(registryID: UInt64, originalMicDst: UInt64?)] = deviceOwnership.compactMap { key, value in
+            if case .ownedBySelf(let orig) = value {
+                return (key, orig)
+            }
+            return nil
+        }
+
+        guard !ownedDevices.isEmpty else {
+            return true
+        }
+
+        let enumResult = backend.enumerateTargetDevices()
+        guard case .success(let devices) = enumResult else {
+            if case .failure(let error) = enumResult {
+                logThrottledReadFailure(error)
+            }
+            return false
+        }
+
+        let claimedByID = Dictionary(
+            uniqueKeysWithValues: devices
+                .filter { predicate($0.vendorID, $0.productID) }
+                .map { ($0.registryID, $0) }
+        )
+        var allSucceeded = true
+
+        for (regID, originalMicDst) in ownedDevices {
+            guard let device = claimedByID[regID] else { continue }
+            switch device.mappingsResult {
+            case .failure(let parseErr):
+                allSucceeded = false
+                logThrottledReadFailure(parseErr)
+            case .success(var current):
+                if let micRule = current.first(where: { $0.src == micSrc }), micRule.dst == f13Dst {
+                    current.removeAll { $0.src == micSrc && $0.dst == f13Dst }
+                    if let orig = originalMicDst {
+                        current.append(KeyMapping(src: micSrc, dst: orig))
+                    }
+                    switch backend.setMappings(forRegistryID: regID, mappings: current) {
+                    case .success:
+                        deviceOwnership.removeValue(forKey: regID)
+                        loggedExternalOverrideDevices.remove(regID)
+                        loggedPreexistingDevices.remove(regID)
+                        KeyInterceptor.shared.log(
+                            "[HIDMappingManager] 插件已认领设备 \(device.productName) (\(hexID(regID)))，已释放默认麦克风映射所有权"
+                        )
+                    case .failure(let writeErr):
+                        allSucceeded = false
+                        KeyInterceptor.shared.log(
+                            "[HIDMappingManager] 释放插件认领设备 \(device.productName) (\(hexID(regID))) 映射所有权失败: \(writeErr.localizedDescription)"
+                        )
+                    }
+                } else {
+                    deviceOwnership.removeValue(forKey: regID)
+                    loggedExternalOverrideDevices.remove(regID)
+                    loggedPreexistingDevices.remove(regID)
+                }
+            }
+        }
+        return allSucceeded
+    }
+
     /// 同步检查当前是否有至少一个目标 HID 设备启用了 Mic->F13 映射，并更新缓存
     static func isMappingActive() -> Bool {
+        let predicate = shouldSkipDevicePredicate
         switch backend.enumerateTargetDevices() {
         case .success(let devices):
             let active = devices.contains { dev in
+                if shouldSkipDevice(dev, predicate: predicate) {
+                    return false
+                }
                 guard case .success(let mappings) = dev.mappingsResult else { return false }
                 return mappings.contains { $0.src == micSrc && $0.dst == f13Dst }
             }
@@ -270,12 +395,53 @@ enum HIDMappingManager {
             }
         }
 
+        let skipPredicate = shouldSkipDevicePredicate
         let attachedIDs = Set(devices.map(\.registryID))
         var anyActive = false
         var allSucceeded = true
 
         for device in devices {
             let regID = device.registryID
+
+            if shouldSkipDevice(device, predicate: skipPredicate) {
+                if case .ownedBySelf(let originalMicDst) = deviceOwnership[regID] {
+                    switch device.mappingsResult {
+                    case .failure(let parseErr):
+                        allSucceeded = false
+                        logThrottledReadFailure(parseErr)
+                    case .success(var current):
+                        if let micRule = current.first(where: { $0.src == micSrc }), micRule.dst == f13Dst {
+                            current.removeAll { $0.src == micSrc && $0.dst == f13Dst }
+                            if let orig = originalMicDst {
+                                current.append(KeyMapping(src: micSrc, dst: orig))
+                            }
+                            switch backend.setMappings(forRegistryID: regID, mappings: current) {
+                            case .success:
+                                deviceOwnership.removeValue(forKey: regID)
+                                loggedExternalOverrideDevices.remove(regID)
+                                loggedPreexistingDevices.remove(regID)
+                                KeyInterceptor.shared.log(
+                                    "[HIDMappingManager] 插件已认领设备 \(device.productName) (\(hexID(regID)))，已释放默认麦克风映射所有权"
+                                )
+                            case .failure(let writeErr):
+                                allSucceeded = false
+                                KeyInterceptor.shared.log(
+                                    "[HIDMappingManager] 释放插件认领设备 \(device.productName) (\(hexID(regID))) 映射所有权失败: \(writeErr.localizedDescription)"
+                                )
+                            }
+                        } else {
+                            deviceOwnership.removeValue(forKey: regID)
+                            loggedExternalOverrideDevices.remove(regID)
+                            loggedPreexistingDevices.remove(regID)
+                        }
+                    }
+                } else {
+                    deviceOwnership.removeValue(forKey: regID)
+                    loggedExternalOverrideDevices.remove(regID)
+                    loggedPreexistingDevices.remove(regID)
+                }
+                continue
+            }
 
             switch device.mappingsResult {
             case .failure(let parseErr):

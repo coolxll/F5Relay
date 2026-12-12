@@ -50,8 +50,26 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
     private var holdThresholdField: NSTextField!
     private var baseTimeoutField: NSTextField!
 
-    // 远程麦联动 (SayAll / 虚拟麦)
+    // 扩展插件（按需启用）
+    #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
+    private static let xiaomiPluginID = "xiaomi-remote"
+    private var xiaomiDirectBLEEnabledCheckbox: NSButton!
+    private var xiaomiCardStatusLabel: NSTextField!
+    private var xiaomiBLEStatusLabel: NSTextField!
+    private var xiaomiBLEReconnectButton: NSButton!
+    private var xiaomiDetailContainer: NSStackView!
+    private var xiaomiKeyMappingEnabledCheckbox: NSButton!
+    private var xiaomiPowerActionPopup: NSPopUpButton!
+    private var xiaomiBackActionPopup: NSPopUpButton!
+    private var xiaomiHomeActionPopup: NSPopUpButton!
+    private var xiaomiTVActionPopup: NSPopUpButton!
+    private var xiaomiMenuActionPopup: NSPopUpButton!
+    #endif
+
+    // 外部虚拟麦触发插件 (SayAll / 虚拟麦)
     private var remoteTriggerEnabledCheckbox: NSButton!
+    private var remoteCardStatusLabel: NSTextField!
+    private var remoteMicDetailContainer: NSStackView!
     private var remoteTriggerKeyPopup: NSPopUpButton!
     private var remoteRequireMarkerCheckbox: NSButton!
     private var remoteInputDevicePopup: NSPopUpButton!
@@ -142,6 +160,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         refreshServerLLMButton.isEnabled = true
         testHealthButton.isEnabled = true
         testClientLLMButton.isEnabled = true
+        refreshPluginStatuses()
 
         window?.center()
         NSApp.activate(ignoringOtherApps: true)
@@ -498,15 +517,102 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
         rootStack.addArrangedSubview(makeSeparator())
 
-        // MARK: - 6. 远程麦联动 (SayAll / 虚拟麦)
-        rootStack.addArrangedSubview(makeSectionHeader("远程麦联动 (SayAll / 虚拟麦)"))
+        // MARK: - 6. 扩展插件（按需启用）
+        rootStack.addArrangedSubview(makeSectionHeader("扩展插件（按需启用）"))
 
+        let pluginIntroLabel = makeWrappingLabel(
+            fontSize: 11.5,
+            color: .secondaryLabelColor,
+            maxWidth: labelColumnWidth + 10 + controlColumnWidth
+        )
+        pluginIntroLabel.stringValue = "仅启用您需要的硬件或外部输入扩展；关闭插件后自动折叠详细设置且不占用后台资源，重新启用时保留原配置。"
+        rootStack.addArrangedSubview(pluginIntroLabel)
+
+        #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
+        // 插件卡片 1：小米遥控器原生直连 (ATVV 蓝牙)
+        xiaomiDirectBLEEnabledCheckbox = NSButton(
+            checkboxWithTitle: "小米遥控器原生直连 (ATVV 蓝牙)",
+            target: self,
+            action: #selector(xiaomiSettingsChanged)
+        )
+        xiaomiCardStatusLabel = makeTruncatingStatusLabel(fontSize: 11.5)
+        let xiaomiCardHeader = makePluginCardHeader(
+            checkbox: xiaomiDirectBLEEnabledCheckbox,
+            permissionBadges: ["蓝牙", "输入监控"],
+            statusLabel: xiaomiCardStatusLabel
+        )
+
+        xiaomiDetailContainer = NSStackView()
+        xiaomiDetailContainer.orientation = .vertical
+        xiaomiDetailContainer.alignment = .leading
+        xiaomiDetailContainer.spacing = 8
+        xiaomiDetailContainer.detachesHiddenViews = true
+
+        xiaomiBLEStatusLabel = makeTruncatingStatusLabel(fontSize: 12)
+        xiaomiBLEReconnectButton = NSButton(title: "重新扫描连接", target: self, action: #selector(reconnectXiaomiBLEClicked))
+        xiaomiBLEReconnectButton.bezelStyle = .rounded
+        xiaomiBLEReconnectButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        xiaomiBLEReconnectButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        let xiaomiStatusStack = NSStackView(views: [xiaomiBLEStatusLabel, xiaomiBLEReconnectButton])
+        xiaomiStatusStack.orientation = .horizontal
+        xiaomiStatusStack.spacing = 8
+        xiaomiStatusStack.alignment = .centerY
+        xiaomiStatusStack.translatesAutoresizingMaskIntoConstraints = false
+        xiaomiStatusStack.widthAnchor.constraint(equalToConstant: controlColumnWidth - 20).isActive = true
+        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "蓝牙状态:", control: xiaomiStatusStack))
+
+        let xiaomiSayAllHintLabel = makeWrappingLabel(
+            fontSize: 11.5,
+            color: .systemOrange,
+            maxWidth: controlColumnWidth - 20
+        )
+        xiaomiSayAllHintLabel.stringValue = "提示：蓝牙 ATVV 为单宿主连接，开启直连模式时请先退出 SayAll；5 键自定义映射需在系统设置授予「输入监控」权限（未授权时自动保留原生按键）。"
+        xiaomiDetailContainer.addArrangedSubview(makeIndentedRow(control: xiaomiSayAllHintLabel))
+
+        xiaomiKeyMappingEnabledCheckbox = NSButton(
+            checkboxWithTitle: "启用遥控器常用按键映射（屏蔽休眠与原生 F5）",
+            target: self,
+            action: #selector(xiaomiSettingsChanged)
+        )
+        xiaomiDetailContainer.addArrangedSubview(makeIndentedRow(control: xiaomiKeyMappingEnabledCheckbox))
+
+        xiaomiPowerActionPopup = makeXiaomiActionPopup()
+        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "电源键 (Power):", control: xiaomiPowerActionPopup, controlWidth: controlColumnWidth - 20))
+
+        xiaomiBackActionPopup = makeXiaomiActionPopup()
+        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "返回键 (Back):", control: xiaomiBackActionPopup, controlWidth: controlColumnWidth - 20))
+
+        xiaomiHomeActionPopup = makeXiaomiActionPopup()
+        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "主页键 (Home):", control: xiaomiHomeActionPopup, controlWidth: controlColumnWidth - 20))
+
+        xiaomiTVActionPopup = makeXiaomiActionPopup()
+        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "电视键 (TV):", control: xiaomiTVActionPopup, controlWidth: controlColumnWidth - 20))
+
+        xiaomiMenuActionPopup = makeXiaomiActionPopup()
+        xiaomiDetailContainer.addArrangedSubview(makeRow(label: "菜单键 (Menu):", control: xiaomiMenuActionPopup, controlWidth: controlColumnWidth - 20))
+
+        rootStack.addArrangedSubview(makePluginCard(header: xiaomiCardHeader, detailContainer: xiaomiDetailContainer))
+        #endif
+
+        // 插件卡片 2：外部虚拟麦触发 (SayAll / 虚拟麦)
         remoteTriggerEnabledCheckbox = NSButton(
-            checkboxWithTitle: "启用远程麦联动（严格按住说话 PTT，独立绑定虚拟麦）",
+            checkboxWithTitle: "外部虚拟麦触发 (SayAll / 虚拟麦)",
             target: self,
             action: #selector(remoteTriggerSettingsChanged)
         )
-        rootStack.addArrangedSubview(makeIndentedRow(control: remoteTriggerEnabledCheckbox))
+        remoteCardStatusLabel = makeTruncatingStatusLabel(fontSize: 11.5)
+        let remoteCardHeader = makePluginCardHeader(
+            checkbox: remoteTriggerEnabledCheckbox,
+            permissionBadges: ["辅助功能"],
+            statusLabel: remoteCardStatusLabel
+        )
+
+        remoteMicDetailContainer = NSStackView()
+        remoteMicDetailContainer.orientation = .vertical
+        remoteMicDetailContainer.alignment = .leading
+        remoteMicDetailContainer.spacing = 8
+        remoteMicDetailContainer.detachesHiddenViews = true
 
         remoteTriggerKeyPopup = NSPopUpButton()
         remoteTriggerKeyPopup.target = self
@@ -515,14 +621,14 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             remoteTriggerKeyPopup.addItem(withTitle: key.displayName)
             remoteTriggerKeyPopup.lastItem?.representedObject = key.rawValue
         }
-        rootStack.addArrangedSubview(makeRow(label: "远程触发键:", control: remoteTriggerKeyPopup))
+        remoteMicDetailContainer.addArrangedSubview(makeRow(label: "远程触发键:", control: remoteTriggerKeyPopup, controlWidth: controlColumnWidth - 20))
 
         remoteRequireMarkerCheckbox = NSButton(
             checkboxWithTitle: "仅拦截 SayAll 合成事件标记 (0x5849414F，本机物理键盘原样放行)",
             target: self,
             action: nil
         )
-        rootStack.addArrangedSubview(makeIndentedRow(control: remoteRequireMarkerCheckbox))
+        remoteMicDetailContainer.addArrangedSubview(makeIndentedRow(control: remoteRequireMarkerCheckbox))
 
         remoteInputDevicePopup = NSPopUpButton()
         remoteInputDevicePopup.target = self
@@ -540,35 +646,164 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         remoteDevicePickerStack.spacing = 8
         remoteDevicePickerStack.alignment = .centerY
         remoteDevicePickerStack.translatesAutoresizingMaskIntoConstraints = false
-        remoteDevicePickerStack.widthAnchor.constraint(equalToConstant: controlColumnWidth).isActive = true
-        rootStack.addArrangedSubview(makeRow(label: "目标输入设备:", control: remoteDevicePickerStack))
+        remoteDevicePickerStack.widthAnchor.constraint(equalToConstant: controlColumnWidth - 20).isActive = true
+        remoteMicDetailContainer.addArrangedSubview(makeRow(label: "目标输入设备:", control: remoteDevicePickerStack))
 
         remoteInputDeviceField = NSTextField()
         remoteInputDeviceField.placeholderString = ASRConfig.defaultRemoteInputDeviceUID
         remoteInputDeviceField.delegate = self
-        rootStack.addArrangedSubview(makeRow(label: "设备 UID/名称:", control: remoteInputDeviceField))
+        remoteMicDetailContainer.addArrangedSubview(makeRow(label: "设备 UID/名称:", control: remoteInputDeviceField, controlWidth: controlColumnWidth - 20))
 
         remoteTailDrainField = NSTextField()
         remoteTailDrainField.placeholderString = "\(ASRConfig.defaultRemoteTailDrainMs)"
         remoteTailDrainField.widthAnchor.constraint(equalToConstant: 76).isActive = true
-        let tailDrainHint = NSTextField(labelWithString: "ms（松开后尾音缓冲，防蓝牙尾帧截断，范围 0-600）")
+        let tailDrainHint = NSTextField(labelWithString: "ms（尾音缓冲，范围 0-600）")
         tailDrainHint.font = NSFont.systemFont(ofSize: 11.5)
         tailDrainHint.textColor = .secondaryLabelColor
         let tailDrainStack = NSStackView(views: [remoteTailDrainField, tailDrainHint])
         tailDrainStack.orientation = .horizontal
         tailDrainStack.spacing = 8
-        rootStack.addArrangedSubview(makeRow(label: "尾音缓冲:", control: tailDrainStack))
+        remoteMicDetailContainer.addArrangedSubview(makeRow(label: "尾音缓冲:", control: tailDrainStack))
 
         keyboardAvoidRemoteMicCheckbox = NSButton(
             checkboxWithTitle: "本机键盘听写自动避开远程虚拟麦",
             target: self,
             action: #selector(remoteTriggerSettingsChanged)
         )
-        rootStack.addArrangedSubview(makeIndentedRow(control: keyboardAvoidRemoteMicCheckbox))
+        remoteMicDetailContainer.addArrangedSubview(makeIndentedRow(control: keyboardAvoidRemoteMicCheckbox))
 
-        let remoteHintLabel = makeWrappingLabel(fontSize: 11.5, color: .secondaryLabelColor)
+        let remoteHintLabel = makeWrappingLabel(
+            fontSize: 11.5,
+            color: .secondaryLabelColor,
+            maxWidth: controlColumnWidth - 20
+        )
         remoteHintLabel.stringValue = "提示：推荐在 SayAll 中将语音键设为右 Option 并勾选合成标记；目标虚拟麦不可用时将报错而绝不回退本机麦。"
-        rootStack.addArrangedSubview(makeIndentedRow(control: remoteHintLabel))
+        remoteMicDetailContainer.addArrangedSubview(makeIndentedRow(control: remoteHintLabel))
+
+        rootStack.addArrangedSubview(makePluginCard(header: remoteCardHeader, detailContainer: remoteMicDetailContainer))
+    }
+
+    private func makePluginCardHeader(
+        checkbox: NSButton,
+        permissionBadges: [String],
+        statusLabel: NSTextField
+    ) -> NSStackView {
+        checkbox.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        checkbox.setContentHuggingPriority(.required, for: .horizontal)
+
+        var views: [NSView] = [checkbox]
+        for badge in permissionBadges {
+            let pill = NSTextField(labelWithString: " \(badge) ")
+            pill.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+            pill.textColor = .secondaryLabelColor
+            pill.wantsLayer = true
+            pill.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
+            pill.layer?.cornerRadius = 4
+            pill.setContentHuggingPriority(.required, for: .horizontal)
+            pill.setContentCompressionResistancePriority(.required, for: .horizontal)
+            views.append(pill)
+        }
+
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        views.append(spacer)
+
+        statusLabel.alignment = .right
+        views.append(statusLabel)
+
+        let row = NSStackView(views: views)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 6
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.widthAnchor.constraint(equalToConstant: labelColumnWidth + controlColumnWidth - 10).isActive = true
+        return row
+    }
+
+    private func makePluginCard(header: NSView, detailContainer: NSStackView) -> NSBox {
+        let box = NSBox()
+        box.boxType = .custom
+        box.cornerRadius = 8
+        box.borderWidth = 1
+        box.borderColor = NSColor.separatorColor.withAlphaComponent(0.6)
+        box.fillColor = NSColor.controlBackgroundColor.withAlphaComponent(0.45)
+        box.contentViewMargins = NSSize(width: 10, height: 10)
+        box.translatesAutoresizingMaskIntoConstraints = false
+
+        let cardStack = NSStackView(views: [header, detailContainer])
+        cardStack.orientation = .vertical
+        cardStack.alignment = .leading
+        cardStack.spacing = 10
+        cardStack.detachesHiddenViews = true
+        cardStack.translatesAutoresizingMaskIntoConstraints = false
+
+        box.contentView = cardStack
+        box.widthAnchor.constraint(equalToConstant: labelColumnWidth + 10 + controlColumnWidth).isActive = true
+        return box
+    }
+
+    #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
+    private func makeXiaomiActionPopup() -> NSPopUpButton {
+        let popup = NSPopUpButton()
+        for action in XiaomiRemoteButtonAction.allCases {
+            popup.addItem(withTitle: action.displayName)
+            popup.lastItem?.representedObject = action.rawValue
+        }
+        return popup
+    }
+
+    private func selectXiaomiAction(_ action: XiaomiRemoteButtonAction, in popup: NSPopUpButton) {
+        if let idx = XiaomiRemoteButtonAction.allCases.firstIndex(of: action) {
+            popup.selectItem(at: idx)
+        }
+    }
+
+    private func selectedXiaomiAction(from popup: NSPopUpButton, fallback: XiaomiRemoteButtonAction) -> XiaomiRemoteButtonAction {
+        guard let raw = popup.selectedItem?.representedObject as? String,
+              let action = XiaomiRemoteButtonAction(rawValue: raw) else {
+            return fallback
+        }
+        return action
+    }
+    #endif
+
+    func refreshPluginStatuses() {
+        #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
+        if xiaomiBLEStatusLabel != nil {
+            let plugin = F5RelayPluginRegistry.shared.plugin(id: Self.xiaomiPluginID)
+            let isChecked = (xiaomiDirectBLEEnabledCheckbox?.state == .on)
+            let text: String
+            let color: NSColor
+            if !isChecked {
+                text = "未启用"
+                color = .secondaryLabelColor
+            } else if let plugin {
+                text = plugin.statusDisplayText
+                if text.contains("已连接") || text.contains("收音中") {
+                    color = text.contains("输入监控") ? .systemOrange : .systemGreen
+                } else if text.contains("未授权") || text.contains("关闭") || text.contains("未开启") || text.contains("输入监控") {
+                    color = .systemOrange
+                } else {
+                    color = .secondaryLabelColor
+                }
+            } else {
+                text = "待保存后生效"
+                color = .secondaryLabelColor
+            }
+            xiaomiBLEStatusLabel.stringValue = text
+            xiaomiBLEStatusLabel.toolTip = text
+            xiaomiBLEStatusLabel.textColor = color
+            xiaomiCardStatusLabel?.stringValue = text
+            xiaomiCardStatusLabel?.toolTip = text
+            xiaomiCardStatusLabel?.textColor = color
+        }
+        #endif
+
+        if remoteCardStatusLabel != nil {
+            let remoteOn = (remoteTriggerEnabledCheckbox?.state == .on)
+            remoteCardStatusLabel.stringValue = remoteOn ? "已启用" : "未启用"
+            remoteCardStatusLabel.textColor = remoteOn ? .systemGreen : .secondaryLabelColor
+        }
     }
 
     private func makeSectionHeader(_ title: String) -> NSTextField {
@@ -614,7 +849,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         return sep
     }
 
-    private func makeRow(label: String, control: NSView) -> NSStackView {
+    private func makeRow(label: String, control: NSView, controlWidth: CGFloat? = nil) -> NSStackView {
         let titleField = NSTextField(labelWithString: label)
         titleField.alignment = .right
         titleField.font = NSFont.systemFont(ofSize: 12.5)
@@ -623,7 +858,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
         if control is NSTextField || control is NSPopUpButton {
             control.translatesAutoresizingMaskIntoConstraints = false
-            control.widthAnchor.constraint(equalToConstant: controlColumnWidth).isActive = true
+            control.widthAnchor.constraint(equalToConstant: controlWidth ?? controlColumnWidth).isActive = true
         }
 
         let row = NSStackView(views: [titleField, control])
@@ -676,6 +911,16 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         holdThresholdField.stringValue = "\(cfg.holdThresholdMs)"
         baseTimeoutField.stringValue = String(format: "%.0f", cfg.requestTimeoutSeconds)
 
+        #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
+        xiaomiDirectBLEEnabledCheckbox.state = cfg.xiaomiDirectBLEEnabled ? .on : .off
+        xiaomiKeyMappingEnabledCheckbox.state = cfg.xiaomiRemoteKeyMappingEnabled ? .on : .off
+        selectXiaomiAction(cfg.xiaomiPowerAction, in: xiaomiPowerActionPopup)
+        selectXiaomiAction(cfg.xiaomiBackAction, in: xiaomiBackActionPopup)
+        selectXiaomiAction(cfg.xiaomiHomeAction, in: xiaomiHomeActionPopup)
+        selectXiaomiAction(cfg.xiaomiTVAction, in: xiaomiTVActionPopup)
+        selectXiaomiAction(cfg.xiaomiMenuAction, in: xiaomiMenuActionPopup)
+        #endif
+
         remoteTriggerEnabledCheckbox.state = cfg.remoteTriggerEnabled ? .on : .off
         if let keyIdx = RemoteTriggerKey.allCases.firstIndex(of: cfg.remoteTriggerKey) {
             remoteTriggerKeyPopup.selectItem(at: keyIdx)
@@ -689,6 +934,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
 
         updateCorruptedConfigBanner()
         updateSectionState()
+        refreshPluginStatuses()
     }
 
     private func reloadAudioDevicePopup(selecting identifier: String) {
@@ -780,6 +1026,25 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         let providerRaw = (providerPopup.selectedItem?.representedObject as? String) ?? ASRHubProvider.auto.rawValue
         let provider = ASRHubProvider(rawValue: providerRaw) ?? .auto
 
+        #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
+        let defaults = ASRConfigSnapshot.defaults
+        let xiaomiDirectEnabled = (xiaomiDirectBLEEnabledCheckbox.state == .on)
+        let xiaomiKeyMappingEnabled = (xiaomiKeyMappingEnabledCheckbox.state == .on)
+        let xiaomiPowerAction = selectedXiaomiAction(from: xiaomiPowerActionPopup, fallback: defaults.xiaomiPowerAction)
+        let xiaomiBackAction = selectedXiaomiAction(from: xiaomiBackActionPopup, fallback: defaults.xiaomiBackAction)
+        let xiaomiHomeAction = selectedXiaomiAction(from: xiaomiHomeActionPopup, fallback: defaults.xiaomiHomeAction)
+        let xiaomiTVAction = selectedXiaomiAction(from: xiaomiTVActionPopup, fallback: defaults.xiaomiTVAction)
+        let xiaomiMenuAction = selectedXiaomiAction(from: xiaomiMenuActionPopup, fallback: defaults.xiaomiMenuAction)
+        #else
+        let xiaomiDirectEnabled = base.xiaomiDirectBLEEnabled
+        let xiaomiKeyMappingEnabled = base.xiaomiRemoteKeyMappingEnabled
+        let xiaomiPowerAction = base.xiaomiPowerAction
+        let xiaomiBackAction = base.xiaomiBackAction
+        let xiaomiHomeAction = base.xiaomiHomeAction
+        let xiaomiTVAction = base.xiaomiTVAction
+        let xiaomiMenuAction = base.xiaomiMenuAction
+        #endif
+
         let remoteEnabled = (remoteTriggerEnabledCheckbox.state == .on)
         let remoteKeyRaw = (remoteTriggerKeyPopup.selectedItem?.representedObject as? String)
             ?? ASRConfig.defaultRemoteTriggerKey.rawValue
@@ -817,7 +1082,15 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             remoteTriggerEventUserData: base.remoteTriggerEventUserData,
             remoteInputDeviceUID: remoteUID,
             remoteTailDrainMs: tailDrainMs,
-            keyboardAvoidRemoteInputDevice: keyboardAvoidRemote
+            keyboardAvoidRemoteInputDevice: keyboardAvoidRemote,
+            xiaomiDirectBLEEnabled: xiaomiDirectEnabled,
+            xiaomiRemotePeripheralUUID: base.xiaomiRemotePeripheralUUID,
+            xiaomiRemoteKeyMappingEnabled: xiaomiKeyMappingEnabled,
+            xiaomiPowerAction: xiaomiPowerAction,
+            xiaomiBackAction: xiaomiBackAction,
+            xiaomiHomeAction: xiaomiHomeAction,
+            xiaomiTVAction: xiaomiTVAction,
+            xiaomiMenuAction: xiaomiMenuAction
         )
     }
 
@@ -851,8 +1124,22 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         serverLLMContainer.alphaValue = llmAlpha
         clientLLMContainer.alphaValue = llmAlpha
 
+        #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
+        let xiaomiOn = (xiaomiDirectBLEEnabledCheckbox.state == .on)
+        let xiaomiMappingOn = (xiaomiKeyMappingEnabledCheckbox.state == .on)
+        xiaomiDetailContainer.isHidden = !xiaomiOn
+        xiaomiBLEReconnectButton.isEnabled = xiaomiOn
+        xiaomiBLEStatusLabel.alphaValue = xiaomiOn ? 1.0 : 0.65
+
+        let xiaomiPopupAlpha: CGFloat = (xiaomiOn && xiaomiMappingOn) ? 1.0 : 0.65
+        for popup in [xiaomiPowerActionPopup, xiaomiBackActionPopup, xiaomiHomeActionPopup, xiaomiTVActionPopup, xiaomiMenuActionPopup] {
+            popup?.isEnabled = xiaomiOn && xiaomiMappingOn
+            popup?.alphaValue = xiaomiPopupAlpha
+        }
+        #endif
+
         let remoteOn = (remoteTriggerEnabledCheckbox.state == .on)
-        let avoidOn = (keyboardAvoidRemoteMicCheckbox.state == .on)
+        remoteMicDetailContainer.isHidden = !remoteOn
         let selectedRemoteKeyRaw = (remoteTriggerKeyPopup.selectedItem?.representedObject as? String)
             ?? ASRConfig.defaultRemoteTriggerKey.rawValue
         let selectedRemoteKey = RemoteTriggerKey(rawValue: selectedRemoteKeyRaw) ?? ASRConfig.defaultRemoteTriggerKey
@@ -867,17 +1154,7 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
             remoteRequireMarkerCheckbox.title = "仅拦截 SayAll 合成事件标记 (0x5849414F，本机物理键盘原样放行)"
             remoteRequireMarkerCheckbox.toolTip = nil
         }
-
-        let remoteAlpha: CGFloat = remoteOn ? 1.0 : 0.65
-        let deviceAlpha: CGFloat = (remoteOn || avoidOn) ? 1.0 : 0.65
-        remoteTriggerKeyPopup.alphaValue = remoteAlpha
-        remoteRequireMarkerCheckbox.alphaValue = remoteAlpha
-        remoteInputDevicePopup.alphaValue = deviceAlpha
-        refreshAudioDevicesButton.alphaValue = deviceAlpha
-        remoteInputDeviceField.alphaValue = deviceAlpha
-        remoteTailDrainField.alphaValue = remoteAlpha
-        // 本机键盘避开虚拟麦独立于远程触发开关，始终保持常亮可配置
-        keyboardAvoidRemoteMicCheckbox.alphaValue = 1.0
+        refreshPluginStatuses()
     }
 
     private func refreshASRHubStatusAndLLMConfig(forceOverwriteFields: Bool) {
@@ -1164,6 +1441,24 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         didUserEditServerLLMFields = true
     }
 
+    #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
+    @objc private func xiaomiSettingsChanged() {
+        updateSectionState()
+    }
+
+    @objc private func reconnectXiaomiBLEClicked() {
+        let savedEnabled = ASRConfig.shared.snapshot().xiaomiDirectBLEEnabled
+        if savedEnabled {
+            F5RelayPluginRegistry.shared.handleReconnectRequest(pluginID: Self.xiaomiPluginID)
+            refreshPluginStatuses()
+        } else {
+            xiaomiBLEStatusLabel.textColor = .systemOrange
+            xiaomiBLEStatusLabel.stringValue = "请先点击「保存」以启用小米蓝牙直连"
+            xiaomiBLEStatusLabel.toolTip = xiaomiBLEStatusLabel.stringValue
+        }
+    }
+    #endif
+
     @objc private func remoteTriggerSettingsChanged() {
         updateSectionState()
     }
@@ -1280,6 +1575,17 @@ final class ConfigWindowController: NSWindowController, NSWindowDelegate, NSText
         openAIModelField.stringValue = ASRConfig.defaultOpenAIModel
         holdThresholdField.stringValue = "\(ASRConfig.defaultHoldThresholdMs)"
         baseTimeoutField.stringValue = String(format: "%.0f", ASRConfig.defaultRequestTimeoutSeconds)
+        #if !F5RELAY_WITHOUT_XIAOMI_PLUGIN
+        let defaults = ASRConfigSnapshot.defaults
+        xiaomiDirectBLEEnabledCheckbox.state = defaults.xiaomiDirectBLEEnabled ? .on : .off
+        xiaomiKeyMappingEnabledCheckbox.state = defaults.xiaomiRemoteKeyMappingEnabled ? .on : .off
+        selectXiaomiAction(defaults.xiaomiPowerAction, in: xiaomiPowerActionPopup)
+        selectXiaomiAction(defaults.xiaomiBackAction, in: xiaomiBackActionPopup)
+        selectXiaomiAction(defaults.xiaomiHomeAction, in: xiaomiHomeActionPopup)
+        selectXiaomiAction(defaults.xiaomiTVAction, in: xiaomiTVActionPopup)
+        selectXiaomiAction(defaults.xiaomiMenuAction, in: xiaomiMenuActionPopup)
+        #endif
+
         remoteTriggerEnabledCheckbox.state = ASRConfig.defaultRemoteTriggerEnabled ? .on : .off
         if let keyIdx = RemoteTriggerKey.allCases.firstIndex(of: ASRConfig.defaultRemoteTriggerKey) {
             remoteTriggerKeyPopup.selectItem(at: keyIdx)

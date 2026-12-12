@@ -205,6 +205,35 @@ enum RemoteTriggerKey: String, Codable, CaseIterable {
     }
 }
 
+enum XiaomiRemoteButtonAction: String, Codable, CaseIterable {
+    case disabled = "disabled"
+    case escape = "escape"
+    case deleteBackward = "deleteBackward"
+    case showDesktop = "showDesktop"
+    case appSwitcher = "appSwitcher"
+    case rightClick = "rightClick"
+    case enter = "enter"
+
+    var displayName: String {
+        switch self {
+        case .disabled:
+            return "关闭 (原生)"
+        case .escape:
+            return "Esc (听写中取消)"
+        case .deleteBackward:
+            return "退格删除 Delete"
+        case .showDesktop:
+            return "显示桌面"
+        case .appSwitcher:
+            return "切换应用 Cmd+Tab"
+        case .rightClick:
+            return "右键菜单"
+        case .enter:
+            return "回车 Return"
+        }
+    }
+}
+
 struct ASRConfigSnapshot: Equatable {
     let operatingMode: OperatingMode
     let backendType: ASRBackendType
@@ -231,6 +260,14 @@ struct ASRConfigSnapshot: Equatable {
     var remoteInputDeviceUID: String
     var remoteTailDrainMs: Int
     var keyboardAvoidRemoteInputDevice: Bool
+    var xiaomiDirectBLEEnabled: Bool
+    var xiaomiRemotePeripheralUUID: String
+    var xiaomiRemoteKeyMappingEnabled: Bool
+    var xiaomiPowerAction: XiaomiRemoteButtonAction
+    var xiaomiBackAction: XiaomiRemoteButtonAction
+    var xiaomiHomeAction: XiaomiRemoteButtonAction
+    var xiaomiTVAction: XiaomiRemoteButtonAction
+    var xiaomiMenuAction: XiaomiRemoteButtonAction
 
     init(
         operatingMode: OperatingMode,
@@ -257,7 +294,15 @@ struct ASRConfigSnapshot: Equatable {
         remoteTriggerEventUserData: Int64 = ASRConfig.defaultRemoteTriggerEventUserData,
         remoteInputDeviceUID: String = ASRConfig.defaultRemoteInputDeviceUID,
         remoteTailDrainMs: Int = ASRConfig.defaultRemoteTailDrainMs,
-        keyboardAvoidRemoteInputDevice: Bool = ASRConfig.defaultKeyboardAvoidRemoteInputDevice
+        keyboardAvoidRemoteInputDevice: Bool = ASRConfig.defaultKeyboardAvoidRemoteInputDevice,
+        xiaomiDirectBLEEnabled: Bool = ASRConfig.defaultXiaomiDirectBLEEnabled,
+        xiaomiRemotePeripheralUUID: String = ASRConfig.defaultXiaomiRemotePeripheralUUID,
+        xiaomiRemoteKeyMappingEnabled: Bool = ASRConfig.defaultXiaomiRemoteKeyMappingEnabled,
+        xiaomiPowerAction: XiaomiRemoteButtonAction = ASRConfig.defaultXiaomiPowerAction,
+        xiaomiBackAction: XiaomiRemoteButtonAction = ASRConfig.defaultXiaomiBackAction,
+        xiaomiHomeAction: XiaomiRemoteButtonAction = ASRConfig.defaultXiaomiHomeAction,
+        xiaomiTVAction: XiaomiRemoteButtonAction = ASRConfig.defaultXiaomiTVAction,
+        xiaomiMenuAction: XiaomiRemoteButtonAction = ASRConfig.defaultXiaomiMenuAction
     ) {
         self.operatingMode = operatingMode
         self.backendType = backendType
@@ -284,6 +329,14 @@ struct ASRConfigSnapshot: Equatable {
         self.remoteInputDeviceUID = remoteInputDeviceUID
         self.remoteTailDrainMs = remoteTailDrainMs
         self.keyboardAvoidRemoteInputDevice = keyboardAvoidRemoteInputDevice
+        self.xiaomiDirectBLEEnabled = xiaomiDirectBLEEnabled
+        self.xiaomiRemotePeripheralUUID = xiaomiRemotePeripheralUUID
+        self.xiaomiRemoteKeyMappingEnabled = xiaomiRemoteKeyMappingEnabled
+        self.xiaomiPowerAction = xiaomiPowerAction
+        self.xiaomiBackAction = xiaomiBackAction
+        self.xiaomiHomeAction = xiaomiHomeAction
+        self.xiaomiTVAction = xiaomiTVAction
+        self.xiaomiMenuAction = xiaomiMenuAction
     }
 
     static let defaults = ASRConfigSnapshot(
@@ -311,7 +364,15 @@ struct ASRConfigSnapshot: Equatable {
         remoteTriggerEventUserData: ASRConfig.defaultRemoteTriggerEventUserData,
         remoteInputDeviceUID: ASRConfig.defaultRemoteInputDeviceUID,
         remoteTailDrainMs: ASRConfig.defaultRemoteTailDrainMs,
-        keyboardAvoidRemoteInputDevice: ASRConfig.defaultKeyboardAvoidRemoteInputDevice
+        keyboardAvoidRemoteInputDevice: ASRConfig.defaultKeyboardAvoidRemoteInputDevice,
+        xiaomiDirectBLEEnabled: ASRConfig.defaultXiaomiDirectBLEEnabled,
+        xiaomiRemotePeripheralUUID: ASRConfig.defaultXiaomiRemotePeripheralUUID,
+        xiaomiRemoteKeyMappingEnabled: ASRConfig.defaultXiaomiRemoteKeyMappingEnabled,
+        xiaomiPowerAction: ASRConfig.defaultXiaomiPowerAction,
+        xiaomiBackAction: ASRConfig.defaultXiaomiBackAction,
+        xiaomiHomeAction: ASRConfig.defaultXiaomiHomeAction,
+        xiaomiTVAction: ASRConfig.defaultXiaomiTVAction,
+        xiaomiMenuAction: ASRConfig.defaultXiaomiMenuAction
     )
 
     var normalizedASRHubBaseURL: String {
@@ -480,6 +541,14 @@ final class ASRConfig {
     static let defaultRemoteInputDeviceAliasName = "MiRemoteV 2ch"
     static let defaultRemoteTailDrainMs = 180
     static let defaultKeyboardAvoidRemoteInputDevice = true
+    static let defaultXiaomiDirectBLEEnabled = false
+    static let defaultXiaomiRemotePeripheralUUID = ""
+    static let defaultXiaomiRemoteKeyMappingEnabled = true
+    static let defaultXiaomiPowerAction: XiaomiRemoteButtonAction = .escape
+    static let defaultXiaomiBackAction: XiaomiRemoteButtonAction = .deleteBackward
+    static let defaultXiaomiHomeAction: XiaomiRemoteButtonAction = .showDesktop
+    static let defaultXiaomiTVAction: XiaomiRemoteButtonAction = .appSwitcher
+    static let defaultXiaomiMenuAction: XiaomiRemoteButtonAction = .rightClick
 
     let configFileURL: URL
 
@@ -598,7 +667,15 @@ final class ASRConfig {
             remoteTriggerEventUserData: resolve(label: "远程事件标记值", loadedVal: loaded.remoteTriggerEventUserData, editedVal: edited.remoteTriggerEventUserData, diskVal: latestDisk.remoteTriggerEventUserData),
             remoteInputDeviceUID: resolve(label: "远程麦克风设备 UID", loadedVal: loaded.remoteInputDeviceUID, editedVal: edited.remoteInputDeviceUID, diskVal: latestDisk.remoteInputDeviceUID),
             remoteTailDrainMs: resolve(label: "远程尾音排空延迟", loadedVal: loaded.remoteTailDrainMs, editedVal: edited.remoteTailDrainMs, diskVal: latestDisk.remoteTailDrainMs),
-            keyboardAvoidRemoteInputDevice: resolve(label: "键盘触发避让远程麦克风", loadedVal: loaded.keyboardAvoidRemoteInputDevice, editedVal: edited.keyboardAvoidRemoteInputDevice, diskVal: latestDisk.keyboardAvoidRemoteInputDevice)
+            keyboardAvoidRemoteInputDevice: resolve(label: "键盘触发避让远程麦克风", loadedVal: loaded.keyboardAvoidRemoteInputDevice, editedVal: edited.keyboardAvoidRemoteInputDevice, diskVal: latestDisk.keyboardAvoidRemoteInputDevice),
+            xiaomiDirectBLEEnabled: resolve(label: "启用小米遥控器直连", loadedVal: loaded.xiaomiDirectBLEEnabled, editedVal: edited.xiaomiDirectBLEEnabled, diskVal: latestDisk.xiaomiDirectBLEEnabled),
+            xiaomiRemotePeripheralUUID: resolve(label: "小米遥控器蓝牙 UUID", loadedVal: loaded.xiaomiRemotePeripheralUUID, editedVal: edited.xiaomiRemotePeripheralUUID, diskVal: latestDisk.xiaomiRemotePeripheralUUID),
+            xiaomiRemoteKeyMappingEnabled: resolve(label: "启用小米遥控器按键映射", loadedVal: loaded.xiaomiRemoteKeyMappingEnabled, editedVal: edited.xiaomiRemoteKeyMappingEnabled, diskVal: latestDisk.xiaomiRemoteKeyMappingEnabled),
+            xiaomiPowerAction: resolve(label: "小米遥控器电源键动作", loadedVal: loaded.xiaomiPowerAction, editedVal: edited.xiaomiPowerAction, diskVal: latestDisk.xiaomiPowerAction),
+            xiaomiBackAction: resolve(label: "小米遥控器返回键动作", loadedVal: loaded.xiaomiBackAction, editedVal: edited.xiaomiBackAction, diskVal: latestDisk.xiaomiBackAction),
+            xiaomiHomeAction: resolve(label: "小米遥控器主页键动作", loadedVal: loaded.xiaomiHomeAction, editedVal: edited.xiaomiHomeAction, diskVal: latestDisk.xiaomiHomeAction),
+            xiaomiTVAction: resolve(label: "小米遥控器直播键动作", loadedVal: loaded.xiaomiTVAction, editedVal: edited.xiaomiTVAction, diskVal: latestDisk.xiaomiTVAction),
+            xiaomiMenuAction: resolve(label: "小米遥控器菜单键动作", loadedVal: loaded.xiaomiMenuAction, editedVal: edited.xiaomiMenuAction, diskVal: latestDisk.xiaomiMenuAction)
         )
 
         return (merged, conflicts)
@@ -630,7 +707,15 @@ final class ASRConfig {
             "remoteTriggerEventUserData": snapshot.remoteTriggerEventUserData,
             "remoteInputDeviceUID": snapshot.normalizedRemoteInputDeviceUID,
             "remoteTailDrainMs": min(max(snapshot.remoteTailDrainMs, 0), 600),
-            "keyboardAvoidRemoteInputDevice": snapshot.keyboardAvoidRemoteInputDevice
+            "keyboardAvoidRemoteInputDevice": snapshot.keyboardAvoidRemoteInputDevice,
+            "xiaomiDirectBLEEnabled": snapshot.xiaomiDirectBLEEnabled,
+            "xiaomiRemotePeripheralUUID": snapshot.xiaomiRemotePeripheralUUID.trimmingCharacters(in: .whitespacesAndNewlines),
+            "xiaomiRemoteKeyMappingEnabled": snapshot.xiaomiRemoteKeyMappingEnabled,
+            "xiaomiPowerAction": snapshot.xiaomiPowerAction.rawValue,
+            "xiaomiBackAction": snapshot.xiaomiBackAction.rawValue,
+            "xiaomiHomeAction": snapshot.xiaomiHomeAction.rawValue,
+            "xiaomiTVAction": snapshot.xiaomiTVAction.rawValue,
+            "xiaomiMenuAction": snapshot.xiaomiMenuAction.rawValue
         ]
         var data = try JSONSerialization.data(
             withJSONObject: dict,
@@ -707,6 +792,15 @@ final class ASRConfig {
             let rawRemoteTailDrainMs = parseInt(dict["remoteTailDrainMs"]) ?? fallback.remoteTailDrainMs
             let clampedRemoteTailDrainMs = min(max(rawRemoteTailDrainMs, 0), 600)
             let keyboardAvoidRemoteInputDevice = parseBool(dict["keyboardAvoidRemoteInputDevice"]) ?? fallback.keyboardAvoidRemoteInputDevice
+            let xiaomiDirectBLEEnabled = parseBool(dict["xiaomiDirectBLEEnabled"]) ?? fallback.xiaomiDirectBLEEnabled
+            let xiaomiRemotePeripheralUUID = ((dict["xiaomiRemotePeripheralUUID"] as? String) ?? fallback.xiaomiRemotePeripheralUUID)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let xiaomiRemoteKeyMappingEnabled = parseBool(dict["xiaomiRemoteKeyMappingEnabled"]) ?? fallback.xiaomiRemoteKeyMappingEnabled
+            let xiaomiPowerAction = (dict["xiaomiPowerAction"] as? String).flatMap(XiaomiRemoteButtonAction.init(rawValue:)) ?? fallback.xiaomiPowerAction
+            let xiaomiBackAction = (dict["xiaomiBackAction"] as? String).flatMap(XiaomiRemoteButtonAction.init(rawValue:)) ?? fallback.xiaomiBackAction
+            let xiaomiHomeAction = (dict["xiaomiHomeAction"] as? String).flatMap(XiaomiRemoteButtonAction.init(rawValue:)) ?? fallback.xiaomiHomeAction
+            let xiaomiTVAction = (dict["xiaomiTVAction"] as? String).flatMap(XiaomiRemoteButtonAction.init(rawValue:)) ?? fallback.xiaomiTVAction
+            let xiaomiMenuAction = (dict["xiaomiMenuAction"] as? String).flatMap(XiaomiRemoteButtonAction.init(rawValue:)) ?? fallback.xiaomiMenuAction
 
             return .success(
                 ASRConfigSnapshot(
@@ -734,7 +828,15 @@ final class ASRConfig {
                     remoteTriggerEventUserData: remoteTriggerEventUserData,
                     remoteInputDeviceUID: remoteInputDeviceUID,
                     remoteTailDrainMs: clampedRemoteTailDrainMs,
-                    keyboardAvoidRemoteInputDevice: keyboardAvoidRemoteInputDevice
+                    keyboardAvoidRemoteInputDevice: keyboardAvoidRemoteInputDevice,
+                    xiaomiDirectBLEEnabled: xiaomiDirectBLEEnabled,
+                    xiaomiRemotePeripheralUUID: xiaomiRemotePeripheralUUID,
+                    xiaomiRemoteKeyMappingEnabled: xiaomiRemoteKeyMappingEnabled,
+                    xiaomiPowerAction: xiaomiPowerAction,
+                    xiaomiBackAction: xiaomiBackAction,
+                    xiaomiHomeAction: xiaomiHomeAction,
+                    xiaomiTVAction: xiaomiTVAction,
+                    xiaomiMenuAction: xiaomiMenuAction
                 )
             )
         } catch {
@@ -974,7 +1076,15 @@ final class ASRConfig {
                     remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
                     remoteInputDeviceUID: cur.remoteInputDeviceUID,
                     remoteTailDrainMs: cur.remoteTailDrainMs,
-                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice,
+                    xiaomiDirectBLEEnabled: cur.xiaomiDirectBLEEnabled,
+                    xiaomiRemotePeripheralUUID: cur.xiaomiRemotePeripheralUUID,
+                    xiaomiRemoteKeyMappingEnabled: cur.xiaomiRemoteKeyMappingEnabled,
+                    xiaomiPowerAction: cur.xiaomiPowerAction,
+                    xiaomiBackAction: cur.xiaomiBackAction,
+                    xiaomiHomeAction: cur.xiaomiHomeAction,
+                    xiaomiTVAction: cur.xiaomiTVAction,
+                    xiaomiMenuAction: cur.xiaomiMenuAction
                 )
             }
         }
@@ -1009,7 +1119,15 @@ final class ASRConfig {
                     remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
                     remoteInputDeviceUID: cur.remoteInputDeviceUID,
                     remoteTailDrainMs: cur.remoteTailDrainMs,
-                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice,
+                    xiaomiDirectBLEEnabled: cur.xiaomiDirectBLEEnabled,
+                    xiaomiRemotePeripheralUUID: cur.xiaomiRemotePeripheralUUID,
+                    xiaomiRemoteKeyMappingEnabled: cur.xiaomiRemoteKeyMappingEnabled,
+                    xiaomiPowerAction: cur.xiaomiPowerAction,
+                    xiaomiBackAction: cur.xiaomiBackAction,
+                    xiaomiHomeAction: cur.xiaomiHomeAction,
+                    xiaomiTVAction: cur.xiaomiTVAction,
+                    xiaomiMenuAction: cur.xiaomiMenuAction
                 )
             }
         }
@@ -1044,7 +1162,15 @@ final class ASRConfig {
                     remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
                     remoteInputDeviceUID: cur.remoteInputDeviceUID,
                     remoteTailDrainMs: cur.remoteTailDrainMs,
-                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice,
+                    xiaomiDirectBLEEnabled: cur.xiaomiDirectBLEEnabled,
+                    xiaomiRemotePeripheralUUID: cur.xiaomiRemotePeripheralUUID,
+                    xiaomiRemoteKeyMappingEnabled: cur.xiaomiRemoteKeyMappingEnabled,
+                    xiaomiPowerAction: cur.xiaomiPowerAction,
+                    xiaomiBackAction: cur.xiaomiBackAction,
+                    xiaomiHomeAction: cur.xiaomiHomeAction,
+                    xiaomiTVAction: cur.xiaomiTVAction,
+                    xiaomiMenuAction: cur.xiaomiMenuAction
                 )
             }
         }
@@ -1079,7 +1205,15 @@ final class ASRConfig {
                     remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
                     remoteInputDeviceUID: cur.remoteInputDeviceUID,
                     remoteTailDrainMs: cur.remoteTailDrainMs,
-                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice,
+                    xiaomiDirectBLEEnabled: cur.xiaomiDirectBLEEnabled,
+                    xiaomiRemotePeripheralUUID: cur.xiaomiRemotePeripheralUUID,
+                    xiaomiRemoteKeyMappingEnabled: cur.xiaomiRemoteKeyMappingEnabled,
+                    xiaomiPowerAction: cur.xiaomiPowerAction,
+                    xiaomiBackAction: cur.xiaomiBackAction,
+                    xiaomiHomeAction: cur.xiaomiHomeAction,
+                    xiaomiTVAction: cur.xiaomiTVAction,
+                    xiaomiMenuAction: cur.xiaomiMenuAction
                 )
             }
         }
@@ -1114,7 +1248,15 @@ final class ASRConfig {
                     remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
                     remoteInputDeviceUID: cur.remoteInputDeviceUID,
                     remoteTailDrainMs: cur.remoteTailDrainMs,
-                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice,
+                    xiaomiDirectBLEEnabled: cur.xiaomiDirectBLEEnabled,
+                    xiaomiRemotePeripheralUUID: cur.xiaomiRemotePeripheralUUID,
+                    xiaomiRemoteKeyMappingEnabled: cur.xiaomiRemoteKeyMappingEnabled,
+                    xiaomiPowerAction: cur.xiaomiPowerAction,
+                    xiaomiBackAction: cur.xiaomiBackAction,
+                    xiaomiHomeAction: cur.xiaomiHomeAction,
+                    xiaomiTVAction: cur.xiaomiTVAction,
+                    xiaomiMenuAction: cur.xiaomiMenuAction
                 )
             }
         }
@@ -1149,7 +1291,15 @@ final class ASRConfig {
                     remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
                     remoteInputDeviceUID: cur.remoteInputDeviceUID,
                     remoteTailDrainMs: cur.remoteTailDrainMs,
-                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice,
+                    xiaomiDirectBLEEnabled: cur.xiaomiDirectBLEEnabled,
+                    xiaomiRemotePeripheralUUID: cur.xiaomiRemotePeripheralUUID,
+                    xiaomiRemoteKeyMappingEnabled: cur.xiaomiRemoteKeyMappingEnabled,
+                    xiaomiPowerAction: cur.xiaomiPowerAction,
+                    xiaomiBackAction: cur.xiaomiBackAction,
+                    xiaomiHomeAction: cur.xiaomiHomeAction,
+                    xiaomiTVAction: cur.xiaomiTVAction,
+                    xiaomiMenuAction: cur.xiaomiMenuAction
                 )
             }
         }
@@ -1184,7 +1334,15 @@ final class ASRConfig {
                     remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
                     remoteInputDeviceUID: cur.remoteInputDeviceUID,
                     remoteTailDrainMs: cur.remoteTailDrainMs,
-                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice,
+                    xiaomiDirectBLEEnabled: cur.xiaomiDirectBLEEnabled,
+                    xiaomiRemotePeripheralUUID: cur.xiaomiRemotePeripheralUUID,
+                    xiaomiRemoteKeyMappingEnabled: cur.xiaomiRemoteKeyMappingEnabled,
+                    xiaomiPowerAction: cur.xiaomiPowerAction,
+                    xiaomiBackAction: cur.xiaomiBackAction,
+                    xiaomiHomeAction: cur.xiaomiHomeAction,
+                    xiaomiTVAction: cur.xiaomiTVAction,
+                    xiaomiMenuAction: cur.xiaomiMenuAction
                 )
             }
         }
@@ -1219,7 +1377,15 @@ final class ASRConfig {
                     remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
                     remoteInputDeviceUID: cur.remoteInputDeviceUID,
                     remoteTailDrainMs: cur.remoteTailDrainMs,
-                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
+                    keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice,
+                    xiaomiDirectBLEEnabled: cur.xiaomiDirectBLEEnabled,
+                    xiaomiRemotePeripheralUUID: cur.xiaomiRemotePeripheralUUID,
+                    xiaomiRemoteKeyMappingEnabled: cur.xiaomiRemoteKeyMappingEnabled,
+                    xiaomiPowerAction: cur.xiaomiPowerAction,
+                    xiaomiBackAction: cur.xiaomiBackAction,
+                    xiaomiHomeAction: cur.xiaomiHomeAction,
+                    xiaomiTVAction: cur.xiaomiTVAction,
+                    xiaomiMenuAction: cur.xiaomiMenuAction
                 )
             }
         }
@@ -1302,6 +1468,120 @@ final class ASRConfig {
                 next.keyboardAvoidRemoteInputDevice = newValue
                 return next
             }
+        }
+    }
+
+    var xiaomiDirectBLEEnabled: Bool {
+        get { snapshot().xiaomiDirectBLEEnabled }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.xiaomiDirectBLEEnabled = newValue
+                return next
+            }
+        }
+    }
+
+    var xiaomiRemotePeripheralUUID: String {
+        get { snapshot().xiaomiRemotePeripheralUUID }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            mutateAndPersist { cur in
+                var next = cur
+                next.xiaomiRemotePeripheralUUID = trimmed
+                return next
+            }
+        }
+    }
+
+    var xiaomiRemoteKeyMappingEnabled: Bool {
+        get { snapshot().xiaomiRemoteKeyMappingEnabled }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.xiaomiRemoteKeyMappingEnabled = newValue
+                return next
+            }
+        }
+    }
+
+    var xiaomiPowerAction: XiaomiRemoteButtonAction {
+        get { snapshot().xiaomiPowerAction }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.xiaomiPowerAction = newValue
+                return next
+            }
+        }
+    }
+
+    var xiaomiBackAction: XiaomiRemoteButtonAction {
+        get { snapshot().xiaomiBackAction }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.xiaomiBackAction = newValue
+                return next
+            }
+        }
+    }
+
+    var xiaomiHomeAction: XiaomiRemoteButtonAction {
+        get { snapshot().xiaomiHomeAction }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.xiaomiHomeAction = newValue
+                return next
+            }
+        }
+    }
+
+    var xiaomiTVAction: XiaomiRemoteButtonAction {
+        get { snapshot().xiaomiTVAction }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.xiaomiTVAction = newValue
+                return next
+            }
+        }
+    }
+
+    var xiaomiMenuAction: XiaomiRemoteButtonAction {
+        get { snapshot().xiaomiMenuAction }
+        set {
+            mutateAndPersist { cur in
+                var next = cur
+                next.xiaomiMenuAction = newValue
+                return next
+            }
+        }
+    }
+
+    func saveXiaomiRemoteSettings(
+        directBLEEnabled: Bool,
+        peripheralUUID: String,
+        keyMappingEnabled: Bool,
+        powerAction: XiaomiRemoteButtonAction,
+        backAction: XiaomiRemoteButtonAction,
+        homeAction: XiaomiRemoteButtonAction,
+        tvAction: XiaomiRemoteButtonAction,
+        menuAction: XiaomiRemoteButtonAction
+    ) {
+        let trimmedUUID = peripheralUUID.trimmingCharacters(in: .whitespacesAndNewlines)
+        mutateAndPersist { cur in
+            var next = cur
+            next.xiaomiDirectBLEEnabled = directBLEEnabled
+            next.xiaomiRemotePeripheralUUID = trimmedUUID
+            next.xiaomiRemoteKeyMappingEnabled = keyMappingEnabled
+            next.xiaomiPowerAction = powerAction
+            next.xiaomiBackAction = backAction
+            next.xiaomiHomeAction = homeAction
+            next.xiaomiTVAction = tvAction
+            next.xiaomiMenuAction = menuAction
+            return next
         }
     }
 
@@ -1389,7 +1669,15 @@ final class ASRConfig {
                 remoteTriggerEventUserData: cur.remoteTriggerEventUserData,
                 remoteInputDeviceUID: cur.remoteInputDeviceUID,
                 remoteTailDrainMs: cur.remoteTailDrainMs,
-                keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice
+                keyboardAvoidRemoteInputDevice: cur.keyboardAvoidRemoteInputDevice,
+                xiaomiDirectBLEEnabled: cur.xiaomiDirectBLEEnabled,
+                xiaomiRemotePeripheralUUID: cur.xiaomiRemotePeripheralUUID,
+                xiaomiRemoteKeyMappingEnabled: cur.xiaomiRemoteKeyMappingEnabled,
+                xiaomiPowerAction: cur.xiaomiPowerAction,
+                xiaomiBackAction: cur.xiaomiBackAction,
+                xiaomiHomeAction: cur.xiaomiHomeAction,
+                xiaomiTVAction: cur.xiaomiTVAction,
+                xiaomiMenuAction: cur.xiaomiMenuAction
             )
         }
     }

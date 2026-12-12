@@ -3,7 +3,7 @@ import ApplicationServices
 import AVFoundation
 import ServiceManagement
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5RelayPluginHost {
     private var statusItem: NSStatusItem!
     private var modeDetailMenuItem: NSMenuItem!
     private var corruptedConfigWarningMenuItem: NSMenuItem!
@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var tapStatusMenuItem: NSMenuItem!
     private var hidStatusMenuItem: NSMenuItem!
     private var onlineStatusMenuItem: NSMenuItem!
+    private var injectedPluginMenuItems: [NSMenuItem] = []
 
     // 操作项
     private var copyLastTranscriptMenuItem: NSMenuItem!
@@ -63,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastHIDCheckUptime: TimeInterval = 0
     private var lastKnownAccessibilityTrusted: Bool = AXIsProcessTrusted()
     private var lastRenderedHistoryVersion: UInt64? = nil
+    private var lastActivePluginIDs: Set<String> = []
 
     private var sigtermSource: DispatchSourceSignal?
     private var sigintSource: DispatchSourceSignal?
@@ -74,8 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupMainEditMenu()
         setupSignalHandlers()
         setupDictationBindings()
+        setupInputPlugins()
         setupStatusBar()
         setupPowerAndSessionObservers()
+
+        // 先同步插件配置与 HID 认领谓词，避免 HIDMappingManager 首轮误接管插件独占设备
+        syncInputPluginsFromConfig(forceReconcileOnRelease: false)
 
         // 统一以期望状态协调器初始化组件
         reconcileState(forceHIDReconcile: true)
@@ -136,6 +142,115 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func setupInputPlugins() {
+        HIDMappingManager.shouldSkipDevicePredicate = { vendorID, productID in
+            F5RelayPluginRegistry.shared.shouldSkipDefaultHIDMapping(vendorID: vendorID, productID: productID)
+        }
+        F5RelayPluginRegistry.registerBuiltInPlugins()
+        F5RelayPluginRegistry.shared.attachAll(host: self)
+    }
+
+    @discardableResult
+    private func syncInputPluginsFromConfig(forceReconcileOnRelease: Bool = true) -> Bool {
+        guard !isCleaningUp else { return false }
+        let cfg = ASRConfig.shared.snapshot()
+        let prevActive = lastActivePluginIDs
+
+        F5RelayPluginRegistry.shared.syncAllConfig(cfg, masterEnabled: KeyInterceptor.shared.isEnabled)
+        F5RelayPluginRegistry.shared.handleHealthTick()
+
+        let currentActive = Set(
+            F5RelayPluginRegistry.shared.plugins
+                .filter(\.isActive)
+                .map(\.descriptor.id)
+        )
+        lastActivePluginIDs = currentActive
+
+        let deactivatedIDs = prevActive.subtracting(currentActive)
+        if !deactivatedIDs.isEmpty {
+            if let activePluginID = DictationController.shared.currentTriggerSource?.externalPluginID,
+               deactivatedIDs.contains(activePluginID),
+               DictationController.shared.state.isActive {
+                DictationController.shared.cancelActiveSession(showCancelledToast: false)
+            }
+            if forceReconcileOnRelease {
+                reconcileState(forceHIDReconcile: true)
+            }
+        }
+
+        return prevActive != currentActive
+    }
+
+    // MARK: - F5RelayPluginHost
+
+    var isMasterEnabled: Bool {
+        KeyInterceptor.shared.isEnabled
+    }
+
+    var isDictationActive: Bool {
+        DictationController.shared.state.isActive
+    }
+
+    var sharedHIDQueue: DispatchQueue {
+        HIDMappingManager.sharedHIDQueue
+    }
+
+    func beginExternalAudioStream(pluginID: String, deviceName: String, sampleRate: Int) {
+        DictationController.shared.handleExternalAudioStreamStart(
+            pluginID: pluginID,
+            deviceName: deviceName,
+            sampleRate: sampleRate
+        )
+    }
+
+    func appendExternalPCMChunk(pluginID: String, pcm16kMono: Data, level: Float) {
+        DictationController.shared.handleExternalAudioPCMChunk(
+            pluginID: pluginID,
+            pcm16kMono: pcm16kMono,
+            level: level
+        )
+    }
+
+    func endExternalAudioStream(pluginID: String, reason: UInt8) {
+        DictationController.shared.handleExternalAudioStreamStop(pluginID: pluginID, reason: reason)
+    }
+
+    func failExternalAudioStream(pluginID: String, message: String) {
+        DictationController.shared.handleExternalAudioStreamError(pluginID: pluginID, message: message)
+    }
+
+    func cancelActiveDictation() {
+        DictationController.shared.handleCancelKeyDown()
+    }
+
+    func pluginStateDidChange(pluginID: String) {
+        let refresh = { [weak self] in
+            guard let self = self else { return }
+            self.configWindowController?.refreshPluginStatuses()
+            self.updateStatusMenuUI()
+        }
+        if Thread.isMainThread {
+            refresh()
+        } else {
+            DispatchQueue.main.async(execute: refresh)
+        }
+    }
+
+    func persistPluginPeripheralUUID(_ uuid: String, pluginID: String) {
+        let trimmed = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if ASRConfig.shared.snapshot().xiaomiRemotePeripheralUUID != trimmed {
+            ASRConfig.shared.xiaomiRemotePeripheralUUID = trimmed
+            KeyInterceptor.shared.log("[AppDelegate] 已记住输入插件 (\(pluginID)) 外设标识，便于休眠唤醒快速重连")
+        }
+    }
+
+    func releaseDefaultHIDForClaimedDevicesAsync() {
+        HIDMappingManager.releaseDevicesMatchingPredicateAsync { [weak self] _ in
+            self?.updateStatusMenuUI()
+        }
+    }
+
     private func setupSignalHandlers() {
         signal(SIGTERM, SIG_IGN)
         signal(SIGINT, SIG_IGN)
@@ -167,6 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         DictationController.shared.cancelActiveSession(showCancelledToast: false)
         TextInjector.shared.flushPendingClipboardRestoreSync()
+        F5RelayPluginRegistry.shared.shutdownAll()
         KeyInterceptor.shared.stop()
         let restored = HIDMappingManager.terminateAndRestoreSync()
         KeyInterceptor.shared.log("[AppDelegate] 退出清理完成，HID 恢复结果: \(restored)")
@@ -237,11 +353,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             KeyInterceptor.shared.log("[AppDelegate] 系统自睡眠中唤醒，重新核验并协调状态...")
             self?.reconcileState(forceHIDReconcile: true)
+            F5RelayPluginRegistry.shared.handleSystemWake()
         }
 
         center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             KeyInterceptor.shared.log("[AppDelegate] 用户会话重新激活，重新核验并协调状态...")
             self?.reconcileState(forceHIDReconcile: true)
+            F5RelayPluginRegistry.shared.handleHealthTick()
         }
     }
 
@@ -473,16 +591,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func syncExternalConfigIfChanged(force: Bool) {
-        if ASRConfig.shared.reloadFromFile(force: force) {
-            KeyInterceptor.shared.syncFromConfig()
-            handleModeTransitionIfNeeded()
+        let reloaded = ASRConfig.shared.reloadFromFile(force: force)
+        KeyInterceptor.shared.syncFromConfig()
+        // 即使 ConfigWindowController 先于监控轮询重载了磁盘配置，仍幂等同步全部已注册插件与运行模式
+        let pluginsChanged = syncInputPluginsFromConfig(forceReconcileOnRelease: true)
+        let modeChanged = handleModeTransitionIfNeeded()
+        if reloaded || pluginsChanged || modeChanged {
             updateStatusMenuUI()
-        } else {
-            KeyInterceptor.shared.syncFromConfig()
         }
     }
 
-    private func handleModeTransitionIfNeeded() {
+    @discardableResult
+    private func handleModeTransitionIfNeeded() -> Bool {
         let currentMode = ASRConfig.shared.operatingMode
         if currentMode != lastKnownMode {
             lastKnownMode = currentMode
@@ -490,7 +610,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 KeyInterceptor.shared.log("[AppDelegate] 已切换至 \(currentMode.rawValue) 模式，取消进行中的语音会话")
                 DictationController.shared.cancelActiveSession(showCancelledToast: false)
             }
+            return true
         }
+        return false
     }
 
     private func refreshOnlineServiceStatus() {
@@ -616,11 +738,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let f5Desc = isPassThrough ? "原始 F5: 穿透" : "原始 F5: 拦截"
         if cfg.operatingMode == .asr {
             let polishSuffix = cfg.llmPolishEnabled ? "+润色" : ""
+            let activePluginCount = F5RelayPluginRegistry.shared.plugins.filter(\.isActive).count
+            let pluginSuffix = activePluginCount > 0 ? " · 插件:\(activePluginCount)" : ""
             let remoteSuffix = cfg.remoteTriggerEnabled ? " · 远程麦" : ""
             let backendDesc = (cfg.backendType == .asrHub)
                 ? "asr-hub/\(cfg.asrHubProvider.rawValue)\(polishSuffix)"
                 : "OpenAI/\(cfg.hudProviderLabel)\(polishSuffix)"
-            modeDetailMenuItem.title = "闪电说听写 · \(backendDesc)\(remoteSuffix) · \(f5Desc)"
+            modeDetailMenuItem.title = "闪电说听写 · \(backendDesc)\(pluginSuffix)\(remoteSuffix) · \(f5Desc)"
         } else {
             modeDetailMenuItem.title = "微信中继 (Fn+Space) · \(f5Desc)"
         }
@@ -649,6 +773,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let isHidActive = HIDMappingManager.isMappingActiveCached
         hidStatusMenuItem.title = isHidActive ? "麦克风重定向: 已生效 ✅" : "麦克风重定向: 未生效 ⏸"
+
+        refreshPluginMenuItems()
 
         // 上次识别结果
         if let last = TextInjector.shared.lastTranscript, !last.isEmpty {
@@ -705,6 +831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             configWindowController = ConfigWindowController(
                 onSaved: { [weak self] in
                     KeyInterceptor.shared.syncFromConfig()
+                    self?.syncInputPluginsFromConfig(forceReconcileOnRelease: true)
                     self?.updateStatusMenuUI()
                     self?.refreshOnlineServiceStatus()
                 },
@@ -784,7 +911,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if DictationController.shared.state.isActive {
             DictationController.shared.cancelActiveSession(showCancelledToast: false)
         }
+        syncInputPluginsFromConfig(forceReconcileOnRelease: false)
         reconcileState(forceHIDReconcile: true)
+    }
+
+    private func refreshPluginMenuItems() {
+        guard let menu = statusItem?.menu else { return }
+        for oldItem in injectedPluginMenuItems {
+            if menu.items.contains(oldItem) {
+                menu.removeItem(oldItem)
+            }
+        }
+        injectedPluginMenuItems.removeAll()
+
+        let newItems = F5RelayPluginRegistry.shared.statusMenuItems()
+        guard !newItems.isEmpty else { return }
+
+        let anchorIndex = menu.index(of: onlineStatusMenuItem)
+        guard anchorIndex >= 0 else { return }
+        var insertIndex = anchorIndex + 1
+        for item in newItems {
+            menu.insertItem(item, at: insertIndex)
+            injectedPluginMenuItems.append(item)
+            insertIndex += 1
+        }
     }
 
     @objc private func copyLastTranscript() {

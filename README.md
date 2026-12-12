@@ -44,7 +44,25 @@
 * **按音频时长动态超时**：
   * 基于基础超时下限（默认 `35s`）与录制时长自动缩放（普通模式 `duration * 1.8 + 20s`，服务端 LLM 润色模式 `duration * 2.5 + 35s`，上限 `360s`），避免长口述或润色触发误超时。
 
-### 4. 远程麦联动（适配 SayAll / 虚拟麦）
+### 4. 可插拔扩展插件架构（按需启用，编译期可裁剪）
+
+* **按需启用（默认零开销）**：
+  * F5Relay 核心 (`Sources/*.swift`) 通过通用输入插件契约 (`Sources/Plugins/InputPlugin.swift`：`F5RelayInputPlugin` / `F5RelayPluginHost` / `F5RelayPluginRegistry`) 与硬件/外部输入扩展完全解耦。
+  * 在设置窗口的 **「扩展插件（按需启用）」** 区域可分别开关每个插件：未启用时详细配置自动折叠隐藏、不占用蓝牙/HID 后台资源且不产生菜单冗余；重新启用时完整保留既有参数。
+  * 支持**编译期零依赖裁剪**：不需要小米遥控器插件时可执行 `./build.sh --build-only --without-xiaomi-plugin`（通过 `-D F5RELAY_WITHOUT_XIAOMI_PLUGIN` 彻底排除 `Sources/Plugins/XiaomiRemote/` 与 `CoreBluetooth` 链接）。
+
+#### 插件 A：小米遥控器原生蓝牙直连（ATVV，免虚拟声卡）
+
+* **零虚拟声卡原生蓝牙收音（无需 SayAll / BlackHole / HAL 驱动）**：
+  * `Sources/Plugins/XiaomiRemote/` 内置 **Android TV Voice over BLE (ATVV v0.4 / v1.0)** GATT 客户端与纯 Swift **IMA-ADPCM** 解码器，通过 macOS 原生 `CoreBluetooth` 直接连接已配对的小米蓝牙语音遥控器（RC001 / RC003，`VID 0x2717 / PID 0x32B8`），按住遥控器语音键即直接接收并解码为 `16kHz / Mono / PCM16` 音频，零触碰 `AVAudioEngine` 与系统麦克风。
+  * 自动兼容 **已配对 macOS HID 设备**（优先 `retrieveConnectedPeripherals` 与已记忆的外设 UUID，休眠唤醒秒连），并无缝复用实时流式字幕 (`WS /ws/transcribe`)、7 柱悬浮胶囊 HUD 波形、双路径 LLM 润色、无痕粘贴与历史防丢。
+* **轻量级 5 键映射与防休眠/防误触隔离**：
+  * 开启插件后，`XiaomiRemoteHIDMapper` 严格仅针对小米遥控器 (`VID 0x2717 / PID 0x32B8`) 隔离操作 `UserKeyMapping`（绝不触碰 Mac 内置键盘或其他外接键盘，同时 `HIDMappingManager` 通过通用插件设备认领谓词自动跳过该设备并在共享串行队列有序释放旧有所有权），默认屏蔽遥控器语音键原生 F5 与电源键防误触休眠，应用退出或关闭开关时精准还原原设备映射。
+  * 可在设置窗口自定义 **电源 (Power)、返回 (Back)、主页 (Home)、电视 (TV)、菜单 (Menu)** 5 键动作（默认：`Esc/取消听写`、`Delete`、`显示桌面`、`Cmd+Tab`、`右键菜单`，也可设为 `Enter` 或关闭）；未授予「输入监控」权限时自动保留 Back/Home/TV/Menu 原生功能并在授权后自动恢复。
+* **单宿主共存提示**：
+  * 蓝牙 ATVV GATT 仅支持单一宿主应用连接，开启 F5Relay 原生蓝牙直连时请先退出 SayAll，以免双方争抢遥控器蓝牙通道；如需继续通过 SayAll + 虚拟声卡联动，可关闭直连开关并改用下方的外部虚拟麦触发插件。
+
+#### 插件 B：外部虚拟麦触发（兼容 SayAll / 虚拟麦回退方案）
 
 * **SayAll 快捷键联动（零干扰本机键盘）**：
   * 在 SayAll 中将语音键设为 **右 Option（`Right Option`）**，并在 F5Relay 设置窗口的 **「远程麦联动 (SayAll / 虚拟麦)」** 区域开启 **启用远程麦联动**。
@@ -86,11 +104,11 @@ F5Relay/
 ├── AppIcon.icns                      # Retina 应用图标
 ├── Sources/
 │   ├── main.swift                    # 应用启动入口
-│   ├── AppDelegate.swift             # 状态栏图标、菜单、配置热加载与生命周期协调
+│   ├── AppDelegate.swift             # 状态栏图标、菜单、F5RelayPluginHost 与生命周期协调
 │   ├── KeyInterceptor.swift          # 非阻塞 CGEventTap 拦截器（双模式 + Esc 取消）
 │   ├── F5Relay-Bridging-Header.h     # Swift/Obj-C 桥接头文件
 │   ├── ObjCBridge.m                  # Obj-C 异常捕获与 IOKit 按设备 HID 映射封装
-│   ├── HIDMappingManager.swift       # IOKit 按 RegistryID 独立麦克风映射与所有权状态机
+│   ├── HIDMappingManager.swift       # IOKit 按 RegistryID 独立麦克风映射、共享串行队列与插件设备避让
 │   ├── ASRConfig.swift               # 配置模型与 ~/.config/f5relay/config.json 安全原子读写
 │   ├── AudioDeviceManager.swift      # CoreAudio 输入设备枚举、严格远程麦解析与 AudioUnit 绑定
 │   ├── AudioRecorder.swift           # AVAudioEngine 16kHz PCM16 录音与内存 WAV 封装
@@ -98,8 +116,15 @@ F5Relay/
 │   ├── RecordingHUD.swift            # 非抢焦毛玻璃悬浮胶囊 HUD 与 7 柱波形
 │   ├── TextInjector.swift            # 剪贴板快照 + Cmd+V 自动上屏 + 无痕恢复
 │   ├── TranscriptHistory.swift       # 本机识别历史持久化存储 (~/.config/f5relay/history.json)
-│   ├── DictationController.swift     # 听写状态机、双路径 LLM 润色与防误触/超时守卫
-│   └── ConfigWindowController.swift  # 原生在线语音与 LLM 润色设置窗口
+│   ├── DictationController.swift     # 听写状态机、外部插件音频流直连入口与双路径 LLM 润色
+│   ├── ConfigWindowController.swift  # 原生在线语音、LLM 润色与按需插件设置窗口
+│   └── Plugins/
+│       ├── InputPlugin.swift         # 通用输入插件契约与 F5RelayPluginRegistry 注册中心
+│       └── XiaomiRemote/             # 可选小米遥控器直连插件（--without-xiaomi-plugin 可裁剪）
+│           ├── XiaomiRemotePlugin.swift    # F5RelayInputPlugin 实现（菜单、生命周期与状态聚合）
+│           ├── ATVVCodec.swift             # ATVV v0.4/v1.0 协议状态机与 IMA-ADPCM 解码器
+│           ├── XiaomiBLEAudioManager.swift # CoreBluetooth 原生直连小米遥控器 ATVV 语音流管理
+│           └── XiaomiRemoteHIDMapper.swift # 小米遥控器 (0x2717/0x32B8) 隔离屏蔽与 5 键映射
 ├── Tests/
 │   └── run_tests.swift               # 零 Xcode 依赖的独立 swiftc 单元测试套件
 └── README.md
@@ -117,6 +142,8 @@ F5Relay/
 2. 仅编译验证（不覆盖 `/Applications/F5Relay.app`）：
    ```bash
    ./build.sh --build-only
+   # 如需最小化构建（不含小米遥控器插件与 CoreBluetooth 链接）：
+   ./build.sh --build-only --without-xiaomi-plugin
    ```
 3. 编译并安装至 `/Applications/F5Relay.app`：
    ```bash
