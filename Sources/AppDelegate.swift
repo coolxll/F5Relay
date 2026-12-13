@@ -19,11 +19,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
     // 顶层条件权限告警行（仅未授权时显示）
     private var authMenuItem: NSMenuItem!
     private var micAuthMenuItem: NSMenuItem!
+    private var secureInputWarningMenuItem: NSMenuItem!
 
     // 诊断与工具子菜单状态行
     private var diagAuthMenuItem: NSMenuItem!
     private var diagMicAuthMenuItem: NSMenuItem!
     private var tapStatusMenuItem: NSMenuItem!
+    private var diagSecureInputMenuItem: NSMenuItem!
     private var hidStatusMenuItem: NSMenuItem!
     private var onlineStatusMenuItem: NSMenuItem!
     private var injectedPluginMenuItems: [NSMenuItem] = []
@@ -55,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
     private var lastCheckedASRHubURL: String?
     private var lastHIDCheckUptime: TimeInterval = 0
     private var lastKnownAccessibilityTrusted: Bool = AXIsProcessTrusted()
+    private var currentSecureInputStatus: SecureInputStatus = .inactive
     private var lastRenderedHistoryVersion: UInt64? = nil
     private var lastActivePluginIDs: Set<String> = []
 
@@ -329,7 +332,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
             }
         }
 
+        refreshSecureInputStatus()
         updateStatusMenuUI()
+    }
+
+    private func refreshSecureInputStatus() {
+        let newStatus = SecureInputMonitor.currentStatus()
+        guard newStatus != currentSecureInputStatus else { return }
+
+        let previous = currentSecureInputStatus
+        currentSecureInputStatus = newStatus
+
+        if newStatus.isEnabled {
+            KeyInterceptor.shared.log(
+                "[SecureInput] 检测到系统安全输入锁 (\(newStatus.logDescription))，本机 F5/F13 按键事件将被系统屏蔽"
+            )
+        } else if previous.isEnabled {
+            KeyInterceptor.shared.log("[SecureInput] 系统安全输入锁已释放，本机 F5/F13 按键监听恢复正常")
+        }
+
+        updateStatusBarIcon(for: DictationController.shared.state)
     }
 
     private func setupPowerAndSessionObservers() {
@@ -362,8 +384,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         let tintColor: NSColor?
         switch state {
         case .idle:
-            symbolName = "waveform.circle"
-            tintColor = nil
+            if currentSecureInputStatus.isEnabled && KeyInterceptor.shared.isEnabled {
+                symbolName = "exclamationmark.triangle.fill"
+                tintColor = .systemOrange
+            } else {
+                symbolName = "waveform.circle"
+                tintColor = nil
+            }
         case .recordingPendingHold, .recordingHandsFree:
             symbolName = "mic.circle.fill"
             tintColor = .systemRed
@@ -371,6 +398,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
             symbolName = "ellipsis.circle"
             tintColor = nil
         }
+
+        button.toolTip = (state == .idle && currentSecureInputStatus.isEnabled && KeyInterceptor.shared.isEnabled)
+            ? currentSecureInputStatus.statusBarTooltip
+            : "F5Relay"
 
         if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "F5Relay") {
             image.isTemplate = true
@@ -414,6 +445,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         micAuthMenuItem.target = self
         micAuthMenuItem.isHidden = true
         menu.addItem(micAuthMenuItem)
+
+        secureInputWarningMenuItem = NSMenuItem(
+            title: SecureInputStatus.inactive.topMenuWarningTitle,
+            action: #selector(handleSecureInputWarning),
+            keyEquivalent: ""
+        )
+        secureInputWarningMenuItem.target = self
+        secureInputWarningMenuItem.isHidden = true
+        menu.addItem(secureInputWarningMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -496,6 +536,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         tapStatusMenuItem.isEnabled = false
         diagSubmenu.addItem(tapStatusMenuItem)
 
+        diagSecureInputMenuItem = NSMenuItem(title: "安全输入状态: 正常 ✅", action: #selector(handleSecureInputWarning), keyEquivalent: "")
+        diagSecureInputMenuItem.target = self
+        diagSecureInputMenuItem.isEnabled = false
+        diagSubmenu.addItem(diagSecureInputMenuItem)
+
         hidStatusMenuItem = NSMenuItem(title: "麦克风重定向: 检查中...", action: nil, keyEquivalent: "")
         hidStatusMenuItem.isEnabled = false
         diagSubmenu.addItem(hidStatusMenuItem)
@@ -531,6 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
 
     func menuWillOpen(_ menu: NSMenu) {
         syncExternalConfigIfChanged(force: true)
+        refreshSecureInputStatus()
         updateStatusMenuUI()
 
         // 后台核验 HID 映射状态
@@ -721,6 +767,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         let isRunning = KeyInterceptor.shared.isRunning
         tapStatusMenuItem.title = isRunning ? "按键拦截器: 正常运行 ✅" : "按键拦截器: 未就绪 ⏸"
 
+        let secureLocked = currentSecureInputStatus.isEnabled
+        secureInputWarningMenuItem.isHidden = !(secureLocked && KeyInterceptor.shared.isEnabled)
+        secureInputWarningMenuItem.title = currentSecureInputStatus.topMenuWarningTitle
+        diagSecureInputMenuItem.title = currentSecureInputStatus.diagMenuTitle
+        diagSecureInputMenuItem.isEnabled = secureLocked
+
         let isHidActive = HIDMappingManager.isMappingActiveCached
         hidStatusMenuItem.title = isHidActive ? "麦克风重定向: 已生效 ✅" : "麦克风重定向: 未生效 ⏸"
 
@@ -825,9 +877,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, F5Rela
         }
     }
 
+    @objc private func handleSecureInputWarning() {
+        refreshSecureInputStatus()
+        updateStatusMenuUI()
+
+        guard currentSecureInputStatus.isEnabled else { return }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "系统安全输入（Secure Input）已被占用"
+
+        let ownerDesc = currentSecureInputStatus.ownerDisplayName ?? "其他应用"
+        alert.informativeText = """
+        当前由 \(ownerDesc) 持有 macOS 安全输入锁。
+
+        在安全输入锁释放前，macOS 会屏蔽所有第三方应用的全局键盘监听，因此本机 F5 物理麦克风键暂时无响应（蓝牙直连的小米遥控器不受影响）。
+
+        处理建议：
+        1. 切换到 \(currentSecureInputStatus.shortOwnerName ?? "对应应用")，点开普通页面空白处或关闭密码输入框/密码管理器弹窗；
+        2. 若仍未释放，请彻底退出（⌘Q）并重启该应用。
+        """
+
+        let runningOwnerApp: NSRunningApplication? = currentSecureInputStatus.ownerPID.flatMap {
+            NSRunningApplication(processIdentifier: $0)
+        }
+        if let app = runningOwnerApp {
+            let appLabel = app.localizedName ?? currentSecureInputStatus.shortOwnerName ?? "占用应用"
+            alert.addButton(withTitle: "切换到 \(appLabel)")
+        }
+        alert.addButton(withTitle: "知道了")
+
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if let app = runningOwnerApp, response == .alertFirstButtonReturn {
+            app.activate(options: [.activateIgnoringOtherApps])
+        }
+
+        refreshSecureInputStatus()
+        updateStatusMenuUI()
+    }
+
     @objc private func toggleEnabled() {
         KeyInterceptor.shared.isEnabled.toggle()
         toggleMenuItem.state = KeyInterceptor.shared.isEnabled ? .on : .off
+        updateStatusBarIcon(for: DictationController.shared.state)
         if KeyInterceptor.shared.isEnabled {
             HIDMappingManager.resetExternalOverride()
         } else if DictationController.shared.state.isActive {

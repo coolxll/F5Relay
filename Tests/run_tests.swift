@@ -20,7 +20,7 @@ import IOKit.hid
 //     Sources/Plugins/XiaomiRemote/XiaomiRemoteHIDMapper.swift \
 //     Sources/Plugins/XiaomiRemote/XiaomiRemotePlugin.swift \
 //     Sources/HIDMappingManager.swift Sources/AudioDeviceManager.swift Sources/AudioRecorder.swift \
-//     Sources/ASRClient.swift Sources/KeyInterceptor.swift Sources/RecordingHUD.swift \
+//     Sources/ASRClient.swift Sources/KeyInterceptor.swift Sources/SecureInputMonitor.swift Sources/RecordingHUD.swift \
 //     Sources/TextInjector.swift Sources/TranscriptHistory.swift Sources/DictationController.swift \
 //     Tests/run_tests.swift -o build/tests/f5relay_tests && ./build/tests/f5relay_tests
 
@@ -1846,6 +1846,49 @@ private func testDirectBLEAudioBufferAndPolicy() {
     }
 }
 
+// MARK: - 8. SecureInputMonitor Tests
+
+private func testSecureInputMonitor() {
+    print("— 8. SecureInputMonitor")
+
+    runTest("IOConsoleUsers 解析优先命中 on-console 会话的 PID") {
+        let consoleUsers: [[String: Any]] = [
+            ["kCGSSessionOnConsoleKey": false, "kCGSSessionSecureInputPID": NSNumber(value: 1001)],
+            ["kCGSSessionOnConsoleKey": true, "kCGSSessionSecureInputPID": NSNumber(value: 43226)],
+        ]
+        try expectEqual(SecureInputMonitor.parseOwnerPID(from: consoleUsers), 43226)
+    }
+
+    runTest("IOConsoleUsers 解析在无 on-console 标记时回退首个有效 PID") {
+        let consoleUsers: [[String: Any]] = [
+            ["kCGSSessionSecureInputPID": 0],
+            ["kCGSSessionSecureInputPID": NSNumber(value: 2048)],
+        ]
+        try expectEqual(SecureInputMonitor.parseOwnerPID(from: consoleUsers), 2048)
+    }
+
+    runTest("IOConsoleUsers 无安全输入锁或无效值时返回 nil") {
+        let consoleUsers: [[String: Any]] = [
+            ["kCGSSessionOnConsoleKey": true],
+            ["kCGSSessionOnConsoleKey": true, "kCGSSessionSecureInputPID": NSNumber(value: -1)],
+        ]
+        try expectEqual(SecureInputMonitor.parseOwnerPID(from: consoleUsers), nil)
+    }
+
+    runTest("SecureInputStatus 告警文案包含应用名与 PID") {
+        let status = SecureInputStatus(isEnabled: true, ownerPID: 43226, ownerAppName: "Google Chrome")
+        try expect(status.topMenuWarningTitle.contains("Google Chrome (PID 43226)"))
+        try expect(status.diagMenuTitle.contains("Google Chrome"))
+        try expect(status.statusBarTooltip.contains("Google Chrome"))
+
+        let unknown = SecureInputStatus(isEnabled: true, ownerPID: nil, ownerAppName: nil)
+        try expect(unknown.topMenuWarningTitle.contains("系统安全输入已开启"))
+        try expect(unknown.diagMenuTitle.contains("已被其他应用占用"))
+
+        try expectEqual(SecureInputStatus.inactive.diagMenuTitle, "安全输入状态: 正常 ✅")
+    }
+}
+
 // MARK: - Main Entry
 
 @main
@@ -1859,6 +1902,7 @@ enum F5RelayTestRunner {
         testATVVCodec()
         testXiaomiRemoteHIDPolicyAndIsolation()
         testDirectBLEAudioBufferAndPolicy()
+        testSecureInputMonitor()
 
         print("=== 测试结果: \(totalTests - failedTests)/\(totalTests) 通过 ===")
         if failedTests > 0 {
